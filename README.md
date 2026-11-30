@@ -16,7 +16,7 @@ The shim is a tiny native wrapper that fixes three protocol mismatches between O
 
 1. Orca calls `session/set_config_option(configId: "mode")`; Doubao only understands the standard `session/set_mode`. The shim answers Orca with a valid response and forwards the mode to Doubao.
 2. Orca restarts a child whose advertised permission mode differs from the launch mode. Doubao can only advertise `default` / `plan` / `bypass_permissions`, so the shim rewrites `currentModeId` to Orca's `auto`. Without this, Orca restarts the child and `session/load` fails with `Resource not found`.
-3. A model switch resets Doubao's reasoning effort to that model's default. Before every prompt the shim re-reads the level chosen in the panel, clamps it to what the current model supports, and calls `session/set_config_option(configId: "effort")`; it waits for that reply before forwarding the prompt so Doubao does not answer `session busy`.
+3. A model switch resets Doubao's reasoning effort to that model's default. When Orca's native model picker sends `session/set_config_option(configId: "effort")`, the shim records that level in `doubao-acp-effort.txt`. Before every prompt it re-reads that level, clamps it to what the current model supports, and calls `session/set_config_option(configId: "effort")`; it waits for that reply before forwarding the prompt so Doubao does not answer `session busy`.
 
 Everything else — `initialize`, `session/new`, `session/prompt`, streaming updates — passes through untouched.
 
@@ -58,19 +58,25 @@ Then:
 
 ## Reasoning effort
 
-The **Reasoning effort** card in the panel writes `doubao-acp-effort.txt` next to the shim. The shim applies it before each prompt, so the next turn uses the new level without restarting Orca.
+Use the native **model** button in Orca's composer. It shows the model and the current effort together; pick the effort there and the shim records it before each prompt, so the next turn uses the new level without restarting Orca.
 
-- `Auto` does not override; a new session follows Doubao's own default.
-- `Low` / `Medium` / `High` / `Extra high` / `Maximum` are clamped to the levels the current model advertises. For example, `Maximum` becomes `High` on Doubao 2.1 Lite.
-- Switching models in Orca resets Doubao's effort to that model's default; the shim reapplies the panel choice before the next prompt.
-
-Orca's native model picker can show a reasoning-effort choice, but only when its model catalog carries per-model `efforts` metadata. Doubao publishes that list through `doubao model list --json`; this plugin ships `tools/patch-orca-effort-catalog.py` to copy it into Orca's `agent-model-catalog.db` (the database is backed up first). Run once, then restart Orca:
+- The native menu only appears when Orca's model catalog carries per-model `efforts` metadata. Doubao publishes that list through `doubao model list --json`; this plugin ships `tools/patch-orca-effort-catalog.py` to copy it into Orca's `agent-model-catalog.db` (the database is backed up first). Run once, then restart Orca:
 
 ```powershell
 py -3 tools/patch-orca-effort-catalog.py
 ```
 
-Without that patch, Orca's Kimi slot has no effort metadata for Doubao models, so the panel remains the reliable place to change effort. The panel and native picker write the same `doubao-acp-effort.txt`, so either path reaches the shim.
+- `Low` / `Medium` / `High` / `Extra high` / `Maximum` are clamped to the levels the current model advertises. For example, `Maximum` becomes `High` on Doubao 2.1 Lite.
+- Switching models in Orca resets Doubao's effort to that model's default; the shim reapplies the recorded level before the next prompt.
+- The plugin panel no longer has a separate effort card. Its bridge card only reminds you where to change it.
+
+The panel and status bar are Chinese. Orca's built-in Chinese locale still ships English `optionValue` strings (`Low / Medium / High / Extra high / Max`), and a plugin language pack is only loaded for marketplace installs, so a local development plugin cannot override that bundle. Run this once (and after each Orca update), then fully quit and reopen Orca:
+
+```powershell
+py -3 tools/patch-orca-locale-zh.py
+```
+
+It edits the unpacked renderer locale in place and keeps a `.doubao-backup` next to it.
 
 ## Quota and usage
 
@@ -136,11 +142,11 @@ gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c
 
 这是把豆包 CLI 的 ACP 服务接进 Orca 的非官方插件。Orca 的插件清单目前没有“注册新 agent”这类贡献点，所以它把豆包挂到 Orca 内置的 **Kimi** 槽位：在 Orca 里点 Kimi 聊天，实际由豆包回答，消耗豆包账号额度，不需要 API key。
 
-安装：装上插件后，右侧栏打开 **Doubao ACP**，点 **Install / repair bridge**，重启 Orca，即可在 Kimi 里和豆包对话。回退按钮会删掉 `agentCmdOverrides.kimi`，恢复 Orca 原来的 Kimi。
+安装：装上插件后，右侧栏打开 **豆包 ACP**，点 **安装 / 修复桥接**，重启 Orca，即可在 Kimi 里和豆包对话。**回滚**会删掉 `agentCmdOverrides.kimi`，恢复 Orca 原来的 Kimi。
 
-面板里的 **Reasoning effort** 可以选择 Auto / Low / Medium / High / Extra high / Maximum：下一轮对话开始前生效，不用重启 Orca；当前模型不支持的档位会自动退到最高可用档。Orca 原生模型选择器只有在 `agent-model-catalog.db` 里带有每个模型的 `efforts` 时才会显示思考强度；运行 `py -3 tools/patch-orca-effort-catalog.py` 会把 `doubao model list --json` 的 17 个模型档位写进 catalog（先备份），重启 Orca 后即可在原生选择器里选。没有打这个补丁时，用面板调即可。
+思考强度直接用输入框里的 **模型** 按钮选：按钮会同时显示模型和当前档位（低 / 中 / 高 / 极高 / 最高），选完下一轮对话生效，不用重启 Orca；当前模型不支持的档位会自动退到最高可用档。插件面板不再单独放思考强度卡片。Orca 原生模型选择器只有在 `agent-model-catalog.db` 里带有每个模型的 `efforts` 时才会显示思考强度；运行 `py -3 tools/patch-orca-effort-catalog.py` 会把 `doubao model list --json` 的 17 个模型档位写进 catalog（先备份），重启 Orca 后即可在原生选择器里选。原生菜单的档位文案来自 Orca 自带中文语言包，而插件语言包只对市场安装生效；本地开发插件要再跑一次 `py -3 tools/patch-orca-locale-zh.py`（会备份原文件），然后完全退出并重开 Orca，原生菜单才会显示“低 / 中 / 高 / 极高 / 最高”。
 
-状态栏的 **豆包 2.3k** 是订阅额度剩余点数；点开面板的 **Quota & usage** 可以看到套餐/赠送余额、已用比例、刷新时间，以及近 30 天按模型统计的点数消耗。额度不是原始 token：豆包 ACP 不透出 `context_window_usage`，接口也只返回“按 token 折算”的点数。
+状态栏的 **豆包 2.3k** 是订阅额度剩余点数；点开面板的 **额度与用量** 可以看到套餐/赠送余额、已用比例、刷新时间，以及近 30 天按模型统计的点数消耗。额度不是原始 token：豆包 ACP 不透出 `context_window_usage`，接口也只返回“按 token 折算”的点数。
 
 Cookie 失效时，用管理员 PowerShell 运行 `tools\refresh-doubao-cookie.ps1`，它会用 VSS 快照读取豆包桌面端的登录 Cookie，解密后写到 `%LOCALAPPDATA%\doubao-acp\doubao-cookie.txt`；这个文件等同登录凭证，不要提交到 Git。
 

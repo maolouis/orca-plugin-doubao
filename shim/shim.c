@@ -71,10 +71,16 @@ static int has_flag(int argc, char **argv, const char *flag) {
 
 static const char *json_string(const char *line, const char *key, char *out, size_t cap) {
     char needle[64];
-    snprintf(needle, sizeof(needle), "\"%s\":\"", key);
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
     const char *pos = strstr(line, needle);
     if (!pos) return NULL;
     pos += strlen(needle);
+    while (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n') pos++;
+    if (*pos != ':') return NULL;
+    pos++;
+    while (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n') pos++;
+    if (*pos != '"') return NULL;
+    pos++;
     size_t i = 0;
     while (pos[i] && pos[i] != '"' && i < cap - 1) { out[i] = pos[i]; i++; }
     out[i] = 0;
@@ -121,6 +127,17 @@ static void read_effort_file(char *out, size_t cap) {
     for (size_t i = 0; out[i]; i++) {
         if (out[i] >= 'A' && out[i] <= 'Z') out[i] += 32;
     }
+}
+
+/* Remember the effort Orca's native model picker sent, so the next prompt
+   reuses that level instead of a stale panel value. */
+static void write_effort_file(const char *value) {
+    if (gEffortFile[0] == 0 || !value || !value[0]) return;
+    FILE *f = fopen(gEffortFile, "wb");
+    if (!f) return;
+    fputs(value, f);
+    fputc('\n', f);
+    fclose(f);
 }
 
 /* 从当前 configOptions 的 effort 项里选一个模型支持、且尽量贴近期望的档位。 */
@@ -216,6 +233,19 @@ static void submit(HANDLE child_in, const char *payload) {
 
 /* returns 1 when the incoming line was fully handled here */
 static int handle_orca_line(HANDLE child_in, char *line) {
+    if (strstr(line, "session/set_config_option")) {
+        char config[64] = "", value[32] = "";
+        json_string(line, "configId", config, sizeof(config));
+        json_string(line, "value", value, sizeof(value));
+        if (strcmp(config, "effort") == 0 && effort_rank(value) >= 0) {
+            write_effort_file(value);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "native effort -> %s", value);
+            note(msg);
+            return 0;
+        }
+    }
+
     if (strstr(line, "session/set_config_option") && strstr(line, "\"configId\":\"mode\"")) {
         char sid[128] = "", id[64] = "", value[64] = "";
         json_string(line, "sessionId", sid, sizeof(sid));
@@ -336,22 +366,24 @@ static DWORD WINAPI downstream(LPVOID arg) {
                     /* synthetic reply: mode set has no configOptions, effort set does */
                     if (strstr(line, "\"configOptions\":[")) {
                         capture_config_options(line);
-                        if (gSessionId[0] != 0) {
-                            char update[9000];
-                            snprintf(update, sizeof(update),
-                                     "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\","
-                                     "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":%s}}}",
-                                     gSessionId, gConfigOptions);
-                            DWORD w;
-                            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), update, (DWORD)strlen(update), &w, NULL);
-                            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "\n", 1, &w, NULL);
-                            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", update); fflush(gLogOut); }
-                        }
+                    }
+                    if (gSessionId[0] != 0) {
+                        char update[9000];
+                        snprintf(update, sizeof(update),
+                                 "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\","
+                                 "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":%s}}}",
+                                 gSessionId, gConfigOptions);
+                        DWORD w;
+                        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), update, (DWORD)strlen(update), &w, NULL);
+                        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "\n", 1, &w, NULL);
+                        if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", update); fflush(gLogOut); }
                     }
                     len = 0;
                     continue;
                 }
-                capture_config_options(line);
+                if (strstr(line, "\"configOptions\":[")) {
+                    capture_config_options(line);
+                }
                 if (gSessionId[0] == 0) json_string(line, "sessionId", gSessionId, sizeof(gSessionId));
                 rewrite_mode(line);
                 if (gLogOut) { fprintf(gLogOut, "%s\n", line); fflush(gLogOut); }

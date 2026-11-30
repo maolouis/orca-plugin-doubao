@@ -1,16 +1,7 @@
 // Doubao ACP Bridge panel: status, one-click install/repair, rollback, logs.
 // No build step: Orca strips types and compiles JSX when the panel loads.
-import { atom, Badge, Button, Card, Heading, plugin, read, Row, Select, set, Spinner, Stack, Text, type PanelContext } from 'orca'
+import { atom, Badge, Button, Card, Heading, plugin, read, Row, set, Spinner, Stack, Text, type PanelContext } from 'orca'
 import type { DoubaoStatus, DoubaoUsage } from './protocol'
-
-const EFFORT_OPTIONS = [
-  { value: 'auto', label: 'Auto (no override)' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'xhigh', label: 'Extra high' },
-  { value: 'max', label: 'Maximum' }
-]
 
 const status = atom<DoubaoStatus | null>(null)
 const usage = atom<DoubaoUsage | null>(null)
@@ -59,7 +50,7 @@ async function install(): Promise<void> {
 async function restore(): Promise<void> {
   if (!read(confirmingRestore)) {
     set(confirmingRestore, true)
-    set(message, 'Click again to confirm rollback: this deletes the Kimi slot override, so Kimi works normally after an Orca restart.')
+    set(message, '再点一次确认回滚：这会删除 Kimi 槽位接管，重启 Orca 后 Kimi 恢复正常。')
     return
   }
   set(confirmingRestore, false)
@@ -75,24 +66,11 @@ async function restore(): Promise<void> {
   }
 }
 
-async function setEffort(effort: string): Promise<void> {
-  set(busy, 'effort')
-  try {
-    const result = await plugin.request('doubao.effort.set', { effort })
-    set(message, result.steps.join('\n'))
-    set(status, await plugin.request('doubao.status', { force: true }))
-  } catch (error) {
-    set(message, error instanceof Error ? error.message : String(error))
-  } finally {
-    set(busy, null)
-  }
-}
-
 async function showLogs(): Promise<void> {
   set(busy, 'logs')
   try {
     const result = await plugin.request('doubao.logs', { lines: 40 })
-    set(logs, result.text || '(no log yet)')
+    set(logs, result.text || '（暂无日志）')
   } catch (error) {
     set(message, error instanceof Error ? error.message : String(error))
   } finally {
@@ -118,122 +96,109 @@ export default function Panel() {
   return (
     <Stack gap="md">
       <Row justify="between">
-        <Heading level={2}>Doubao ACP</Heading>
-        <Badge tone={s === null ? 'neutral' : tone(ready)}>{s === null ? 'Checking' : ready ? 'Ready' : 'Needs setup'}</Badge>
+        <Heading level={2}>豆包 ACP</Heading>
+        <Badge tone={s === null ? 'neutral' : tone(ready)}>{s === null ? '检查中' : ready ? '就绪' : '需要安装'}</Badge>
       </Row>
 
       {s === null ? (
-        <Spinner label="Checking the Doubao CLI and the ACP bridge" />
+        <Spinner label="正在检查豆包 CLI 和 ACP 桥接" />
       ) : (
         <Stack gap="sm">
-          <Card title="Doubao CLI">
+          <Card title="豆包 CLI">
             <Stack gap="xs">
               <Row justify="between">
-                <Text size="sm">Executable</Text>
-                <Badge tone={tone(s.cli.exists)}>{s.cli.exists ? 'Found' : 'Missing'}</Badge>
+                <Text size="sm">可执行文件</Text>
+                <Badge tone={tone(s.cli.exists)}>{s.cli.exists ? '已找到' : '缺失'}</Badge>
               </Row>
               <Text muted size="xs">{s.cli.path}</Text>
               <Row justify="between">
-                <Text size="sm">Login</Text>
+                <Text size="sm">登录</Text>
                 <Badge tone={s.auth.state === 'ok' ? 'success' : s.auth.state === 'failed' ? 'danger' : 'neutral'}>
-                  {s.auth.state === 'ok' ? 'Verified' : s.auth.state === 'failed' ? 'Failed' : 'Unknown'}
+                  {s.auth.state === 'ok' ? '已验证' : s.auth.state === 'failed' ? '失败' : '未知'}
                 </Badge>
               </Row>
               <Text muted size="xs">{s.auth.detail}</Text>
             </Stack>
           </Card>
 
-          <Card title="ACP bridge">
+          <Card title="ACP 桥接">
             <Stack gap="xs">
               <Row justify="between">
-                <Text size="sm">Shim binary</Text>
-                <Badge tone={tone(s.shim.exists)}>{s.shim.exists ? `${Math.round(s.shim.bytes / 1024)} KB` : 'Missing'}</Badge>
+                <Text size="sm">Shim 二进制</Text>
+                <Badge tone={tone(s.shim.exists)}>{s.shim.exists ? `${Math.round(s.shim.bytes / 1024)} KB` : '缺失'}</Badge>
               </Row>
               <Text muted size="xs">{s.shim.path}</Text>
               <Row justify="between">
-                <Text size="sm">Kimi slot override</Text>
-                <Badge tone={tone(s.bridge.active)}>{s.bridge.active ? 'Wired' : 'Not wired'}</Badge>
+                <Text size="sm">Kimi 槽位接管</Text>
+                <Badge tone={tone(s.bridge.active)}>{s.bridge.active ? '已接管' : '未接管'}</Badge>
               </Row>
               <Text muted size="xs">{s.bridge.note}</Text>
-              {s.bridge.override ? <Text muted size="xs">Current value: {s.bridge.override}</Text> : null}
+              {s.bridge.override ? <Text muted size="xs">当前值: {s.bridge.override}</Text> : null}
+              <Text muted size="xs">思考强度在输入框的“模型”按钮里选择，插件会把档位同步给豆包。</Text>
             </Stack>
           </Card>
 
-          <Card title="Quota & usage">
+          <Card title="额度与用量">
             {u === null ? (
-              <Spinner label="Reading Doubao quota" />
+              <Spinner label="正在读取豆包额度" />
             ) : !u.ok ? (
               <Stack gap="xs">
                 <Text muted size="xs">{u.error}</Text>
                 <Button variant="ghost" icon="refresh" onPress={() => void refreshUsage(true)}>
-                  Retry
+                  重试
                 </Button>
               </Stack>
             ) : (
               <Stack gap="xs">
                 <Row justify="between">
-                  <Text size="sm">Remaining</Text>
+                  <Text size="sm">剩余额度</Text>
                   <Badge tone={u.quota.packageUsedPercent >= 95 ? 'danger' : u.quota.packageUsedPercent >= 80 ? 'warning' : 'success'}>
                     {u.quota.remaining.toLocaleString()}
                   </Badge>
                 </Row>
                 <Row justify="between">
-                  <Text size="sm">Package</Text>
+                  <Text size="sm">套餐</Text>
                   <Text size="sm">
-                    {u.quota.packageUsed.toLocaleString()} / {u.quota.packageTotal.toLocaleString()} ({Math.round(u.quota.packageUsedPercent)}% used)
+                    {u.quota.packageUsed.toLocaleString()} / {u.quota.packageTotal.toLocaleString()}（{Math.round(u.quota.packageUsedPercent)}% 已用）
                   </Text>
                 </Row>
                 <Row justify="between">
-                  <Text size="sm">Gift quota</Text>
-                  <Text size="sm">{u.quota.giftRemaining.toLocaleString()} left</Text>
+                  <Text size="sm">赠送额度</Text>
+                  <Text size="sm">剩余 {u.quota.giftRemaining.toLocaleString()}</Text>
                 </Row>
                 <Row justify="between">
-                  <Text size="sm">Package reset</Text>
-                  <Text muted size="xs">{u.quota.resetAt ? new Date(u.quota.resetAt).toLocaleString() : 'unknown'}</Text>
+                  <Text size="sm">套餐刷新</Text>
+                  <Text muted size="xs">{u.quota.resetAt ? new Date(u.quota.resetAt).toLocaleString('zh-CN') : '未知'}</Text>
                 </Row>
                 <Row justify="between">
-                  <Text size="sm">Recent spend</Text>
+                  <Text size="sm">近 30 天消耗</Text>
                   <Text size="sm">
-                    {u.spend.points.toFixed(2)} points / {u.spend.entries} entries
+                    {u.spend.points.toFixed(2)} 点 / {u.spend.entries} 条
                   </Text>
                 </Row>
                 <Text muted size="xs">
-                  Today {u.spend.today.toFixed(2)} points. By model: {u.spend.byModel.map((m) => `${m.name} ${m.points.toFixed(2)}`).join(' · ') || 'none'}
+                  今日 {u.spend.today.toFixed(2)} 点。按模型：{u.spend.byModel.map((m) => `${m.name} ${m.points.toFixed(2)}`).join(' · ') || '无'}
                 </Text>
                 <Text muted size="xs">{u.tokenNote}</Text>
                 <Button variant="ghost" icon="refresh" onPress={() => void refreshUsage(true)} disabled={b !== null}>
-                  Refresh quota
+                  刷新额度
                 </Button>
               </Stack>
             )}
           </Card>
 
-          <Card title="Reasoning effort">
-            <Stack gap="xs">
-              <Select
-                label="Thinking level"
-                value={s.effort.current}
-                options={EFFORT_OPTIONS}
-                disabled={b !== null}
-                onChange={(value) => void setEffort(value)}
-              />
-              <Text muted size="xs">{s.effort.note}</Text>
-              <Text muted size="xs">Applied before the next prompt, no Orca restart needed. If the current model lacks that level, the highest supported level is used.</Text>
-            </Stack>
-          </Card>
-
           <Row gap="xs" wrap>
             <Button variant="ghost" icon="refresh" onPress={() => refresh(true)} disabled={b !== null}>
-              Refresh
+              刷新
             </Button>
             <Button icon="download" onPress={install} disabled={b !== null}>
-              {b === 'install' ? 'Installing…' : 'Install / repair bridge'}
+              {b === 'install' ? '安装中…' : '安装 / 修复桥接'}
             </Button>
             <Button variant="ghost" icon="refresh" onPress={showLogs} disabled={b !== null}>
-              Logs
+              日志
             </Button>
             <Button variant="ghost" tone="danger" icon="delete" onPress={restore} disabled={b !== null}>
-              {confirming ? 'Confirm rollback' : 'Roll back'}
+              {confirming ? '确认回滚' : '回滚'}
             </Button>
           </Row>
 
@@ -244,13 +209,13 @@ export default function Panel() {
           ) : null}
 
           {logText ? (
-            <Card title="shim.log (tail)">
+            <Card title="shim.log（末尾）">
               <Text size="xs">{logText}</Text>
             </Card>
           ) : null}
 
           <Text muted size="xs">
-            Chats with Kimi in Orca actually run the Doubao CLI over ACP and use your Doubao account quota. Restart Orca after installing or changing the bridge.
+            Orca 里的 Kimi 对话实际通过 ACP 调用豆包 CLI，并使用你的豆包账号额度。安装或修改桥接后需要重启 Orca。
           </Text>
         </Stack>
       )}

@@ -21,14 +21,14 @@ const SHIM_ASSET = join('assets', SHIM_NAME)
 const EFFORT_NAME = 'doubao-acp-effort.txt'
 const EFFORT_VALUES = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 const EFFORT_LABELS: Record<string, string> = {
-  auto: 'Auto (no override)',
-  none: 'None',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra high',
-  max: 'Maximum'
+  auto: '自动（不覆盖）',
+  none: '无',
+  minimal: '最小',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高'
 }
 const BACKUP_ROOT = join(LOCALAPPDATA, 'doubao-acp', 'backups')
 /** Orca keeps its state under %APPDATA%\orca (a junction on machines that moved it). */
@@ -39,7 +39,7 @@ const USAGE_BASE = 'https://www.doubao.com'
 const USAGE_QUERY =
   '?version_code=20800&language=zh&device_platform=web&doubao_device_platform=web&aid=497858&os=&real_aid=497858&pkg_type=release_version&pc_version=0.1.0&doubao_pc_version=0.1.0&region=&sys_region=&samantha_web=1&web_platform=desktop&use-olympus-account=1'
 const TOKEN_NOTE =
-  'Doubao does not expose token counts to ACP or to this public quota API. Its quota is the token-derived point pool, so points are the visible usage metric; exact tokens would need an internal CLI field (ext.context_window_usage) that ACP does not forward.'
+  '豆包 ACP 不向 Orca 透出原始 token 数，公开配额接口也只返回“按 token 折算”的点数。面板显示的是点数；要精确 token，需要 CLI/ACP 先暴露 ext.context_window_usage。'
 
 let api: OrcaWorkerApi | null = null
 let statusCache: { at: number; status: DoubaoStatus } | null = null
@@ -65,7 +65,7 @@ function readEffort(path: string): { current: string; note: string } {
   const current = (EFFORT_VALUES as readonly string[]).includes(raw) ? raw : 'auto'
   return {
     current,
-    note: raw && current !== raw ? `File says ${raw}, which is not a valid level; using auto` : current === 'auto' ? 'Do not override; a new session uses the model default' : `Next prompt will switch to ${EFFORT_LABELS[current] ?? current}`
+    note: raw && current !== raw ? `文件里是 ${raw}，不是有效档位；已按自动处理` : current === 'auto' ? '不覆盖；新会话使用模型默认档位' : `下一轮将切换到 ${EFFORT_LABELS[current] ?? current}`
   }
 }
 
@@ -73,15 +73,15 @@ function readEffort(path: string): { current: string; note: string } {
 function writeEffort(path: string, effort: string): DoubaoAction {
   const value = String(effort ?? '').trim().toLowerCase()
   if (!(EFFORT_VALUES as readonly string[]).includes(value)) {
-    return { ok: false, steps: [`Not a valid effort level: ${effort}`] }
+    return { ok: false, steps: [`不是有效的思考强度档位：${effort}`] }
   }
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, `${value}\n`, 'utf8')
   return {
     ok: true,
     steps: [
-      `Reasoning effort set to ${EFFORT_LABELS[value] ?? value}`,
-      value === 'auto' ? 'No override; the model default applies' : 'Takes effect on the next prompt; a model without this level falls back to the highest level it supports'
+      `思考强度已设为 ${EFFORT_LABELS[value] ?? value}`,
+      value === 'auto' ? '不覆盖；使用模型默认档位' : '下一轮对话生效；模型不支持该档位时会退到它支持的最高档'
     ]
   }
 }
@@ -128,7 +128,7 @@ function run(file: string, args: string[], timeoutMs: number): Promise<{ ok: boo
 
 async function readBridge(shimPath: string): Promise<DoubaoStatus['bridge']> {
   const base = { dbPath: DB, dbExists: existsSync(DB), override: null as string | null, active: false, note: '' }
-  if (!base.dbExists) return { ...base, note: 'Orca profile-state.db not found' }
+  if (!base.dbExists) return { ...base, note: '未找到 Orca 的 profile-state.db' }
   try {
     const { DatabaseSync } = await import('node:sqlite')
     const db = new DatabaseSync(DB, { readOnly: true })
@@ -136,7 +136,7 @@ async function readBridge(shimPath: string): Promise<DoubaoStatus['bridge']> {
       const row = db.prepare("select payload from profile_state_documents where domain='settings'").get() as
         | { payload: string }
         | undefined
-      if (!row) return { ...base, note: 'Orca settings row missing' }
+      if (!row) return { ...base, note: 'Orca 设置记录缺失' }
       const settings = JSON.parse(row.payload) as { agentCmdOverrides?: Record<string, string> }
       const override = settings.agentCmdOverrides?.kimi ?? null
       const active = override !== null && override.toLowerCase() === shimPath.toLowerCase()
@@ -144,7 +144,7 @@ async function readBridge(shimPath: string): Promise<DoubaoStatus['bridge']> {
         ...base,
         override,
         active,
-        note: override === null ? 'Kimi slot not bridged yet' : active ? 'Bridge is wired to the Kimi slot' : `Kimi slot points elsewhere: ${override}`
+        note: override === null ? 'Kimi 槽位尚未接管' : active ? '已接管 Kimi 启动位' : `Kimi 槽位指向别处：${override}`
       }
     } finally {
       db.close()
@@ -162,7 +162,7 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
   const effortPath = join(dirname(shim), EFFORT_NAME)
 
   const cliExists = existsSync(DOUBAO_EXE)
-  let auth: DoubaoStatus['auth'] = { state: 'unknown', detail: 'not checked' }
+  let auth: DoubaoStatus['auth'] = { state: 'unknown', detail: '尚未检查' }
   if (cliExists) {
     // Local check, not --verify: the online verify call occasionally answers `conflict`
     // when something else is checking at the same time, which would read as a failure.
@@ -171,10 +171,10 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
     const transient = /conflict|无法在线复核|稍后重试|timeout/i.test(result.text)
     auth = {
       state: transient ? 'unknown' : /登录成功|已通过验证|logged in/i.test(result.text) ? 'ok' : 'failed',
-      detail: text || (result.ok ? 'no output' : 'command failed')
+      detail: text || (result.ok ? '无输出' : '命令执行失败')
     }
   } else {
-    auth = { state: 'failed', detail: 'doubao.exe not found' }
+    auth = { state: 'failed', detail: '未找到 doubao.exe' }
   }
 
   const shimExists = existsSync(shim)
@@ -248,7 +248,7 @@ async function postUsage(path: string, body: unknown, cookie: string): Promise<a
   })
   if (!response.ok) throw new Error(`HTTP ${response.status} from ${path}`)
   const json = (await response.json()) as { code?: number; message?: string; msg?: string; data?: any }
-  if (json.code !== 0) throw new Error(`code ${json.code ?? '?'}: ${json.message || json.msg || 'request failed'}`)
+  if (json.code !== 0) throw new Error(`code ${json.code ?? '?'}: ${json.message || json.msg || '请求失败'}`)
   return json.data
 }
 
@@ -262,7 +262,7 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     cookie = ''
   }
   if (!cookie) {
-    const usage = emptyUsage(`Cookie not found at ${USAGE_COOKIE}. Run tools/refresh-doubao-cookie.ps1 once to copy the signed-in Doubao session.`)
+    const usage = emptyUsage(`未找到 Cookie：${USAGE_COOKIE}。请运行一次 tools/refresh-doubao-cookie.ps1，从已登录的豆包会话复制凭证。`)
     usageCache = { at: Date.now(), usage }
     return usage
   }
@@ -361,8 +361,8 @@ async function pushUsageStatus(force = false): Promise<DoubaoUsage> {
   const text = usage.ok ? `豆包 ${compact(usage.quota.remaining)}` : '豆包 —'
   const tone = usage.ok ? (usage.quota.packageUsedPercent >= 95 ? 'danger' : usage.quota.packageUsedPercent >= 80 ? 'warning' : 'success') : 'neutral'
   const tooltip = usage.ok
-    ? `Doubao quota: ${usage.quota.remaining.toLocaleString()} left (${usage.quota.plan}); package ${usage.quota.packageUsed.toLocaleString()}/${usage.quota.packageTotal.toLocaleString()} (${Math.round(usage.quota.packageUsedPercent)}% used); gift ${usage.quota.giftRemaining.toLocaleString()} left; today ${usage.spend.today.toFixed(2)} points`
-    : `Doubao quota unavailable: ${usage.error ?? 'unknown error'}`
+    ? `豆包额度：剩余 ${usage.quota.remaining.toLocaleString()}（${usage.quota.plan}）；套餐 ${usage.quota.packageUsed.toLocaleString()}/${usage.quota.packageTotal.toLocaleString()}（已用 ${Math.round(usage.quota.packageUsedPercent)}%）；赠送剩余 ${usage.quota.giftRemaining.toLocaleString()}；今日 ${usage.spend.today.toFixed(2)} 点`
+    : `豆包额度不可用：${usage.error ?? '未知错误'}`
   await api.host.call('statusBar.update', { id: 'doubao-quota', text, tone, tooltip }).catch(() => undefined)
   return usage
 }
@@ -383,32 +383,32 @@ function installShim(asset: string, dest: string): string[] {
   const steps: string[] = []
   try {
     copyFileSync(asset, dest)
-    steps.push(`Installed shim: ${dest}`)
+    steps.push(`已安装 Shim：${dest}`)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw error
     const old = `${dest}.old-${Date.now()}`
     renameSync(dest, old)
     copyFileSync(asset, dest)
-    steps.push(`Installed shim: ${dest}`)
-    steps.push(`The old shim was in use; moved it to ${old}. Restart Orca or open a new chat to use the new bridge.`)
+    steps.push(`已安装 Shim：${dest}`)
+    steps.push(`旧 Shim 正在被占用，已改名到 ${old}。重启 Orca 或开一个新聊天即可使用新桥接。`)
   }
   return steps
 }
 
 async function patchOverride(next: string | null): Promise<DoubaoAction> {
   const steps: string[] = []
-  if (!existsSync(DB)) return { ok: false, steps: ['Orca profile-state.db not found; open Orca once first'] }
+  if (!existsSync(DB)) return { ok: false, steps: ['未找到 Orca 的 profile-state.db；请先打开一次 Orca'] }
   const dir = pluginDir()
   const asset = join(dir, SHIM_ASSET)
   if (next !== null) {
-    if (!existsSync(asset)) return { ok: false, steps: [`Bundled shim missing from the plugin: ${asset}`] }
+    if (!existsSync(asset)) return { ok: false, steps: [`插件缺少自带的 Shim：${asset}`] }
     mkdirSync(dirname(next), { recursive: true })
     steps.push(...installShim(asset, next))
   }
 
   const backup = backupDb()
-  steps.push(`Backed up Orca settings: ${backup}`)
+  steps.push(`已备份 Orca 设置：${backup}`)
 
   const { DatabaseSync } = await import('node:sqlite')
   const db = new DatabaseSync(DB)
@@ -416,7 +416,7 @@ async function patchOverride(next: string | null): Promise<DoubaoAction> {
     const row = db.prepare("select payload, revision from profile_state_documents where domain='settings'").get() as
       | { payload: string; revision: number }
       | undefined
-    if (!row) return { ok: false, steps: [...steps, 'Orca settings row missing'] }
+    if (!row) return { ok: false, steps: [...steps, 'Orca 设置记录缺失'] }
     const settings = JSON.parse(row.payload) as { agentCmdOverrides?: Record<string, string> }
     const overrides = { ...(settings.agentCmdOverrides ?? {}) }
     if (next === null) delete overrides.kimi
@@ -436,8 +436,8 @@ async function patchOverride(next: string | null): Promise<DoubaoAction> {
       Date.now()
     )
     db.prepare("update profile_state_meta set value=? where key='revision'").run(String(nextRev))
-    steps.push(next === null ? 'Removed agentCmdOverrides.kimi; restart Orca for the original Kimi CLI' : `agentCmdOverrides.kimi now points at ${next}`)
-    steps.push('Restart Orca to apply: Quit Orca, then open it again')
+    steps.push(next === null ? '已移除 agentCmdOverrides.kimi；重启 Orca 即恢复原版 Kimi CLI' : `agentCmdOverrides.kimi 已指向 ${next}`)
+    steps.push('重启 Orca 后生效：完全退出 Orca，再重新打开')
     return { ok: true, steps }
   } finally {
     db.close()
@@ -452,24 +452,24 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('doubao.check', async () => {
     const s = await buildStatus(true)
     return [
-      `Doubao CLI: ${s.cli.exists ? 'installed' : 'missing'} (${s.cli.path})`,
-      `Login: ${s.auth.state} - ${s.auth.detail}`,
-      `Shim: ${s.shim.exists ? `installed, ${Math.round(s.shim.bytes / 1024)} KB` : 'missing'} (${s.shim.path})`,
-      `Bridge: ${s.bridge.active ? 'wired to the Kimi slot' : 'not wired'} - ${s.bridge.note}`
+      `豆包 CLI：${s.cli.exists ? '已安装' : '缺失'}（${s.cli.path}）`,
+      `登录：${s.auth.state} - ${s.auth.detail}`,
+      `Shim：${s.shim.exists ? `已安装，${Math.round(s.shim.bytes / 1024)} KB` : '缺失'}（${s.shim.path}）`,
+      `桥接：${s.bridge.active ? '已接管 Kimi 槽位' : '未接管'} - ${s.bridge.note}`
     ].join('\n')
   })
 
   orca.commands.register('doubao.usage', async () => {
     const u = await pushUsageStatus(true)
-    if (!u.ok) return `Doubao quota unavailable: ${u.error ?? 'unknown error'}`
-    const reset = u.quota.resetAt ? new Date(u.quota.resetAt).toLocaleString() : 'unknown'
+    if (!u.ok) return `豆包额度不可用：${u.error ?? '未知错误'}`
+    const reset = u.quota.resetAt ? new Date(u.quota.resetAt).toLocaleString('zh-CN') : '未知'
     return [
-      `Plan: ${u.quota.plan || 'unknown'}`,
-      `Remaining: ${u.quota.remaining.toLocaleString()} (package ${u.quota.packageRemaining.toLocaleString()} + gift ${u.quota.giftRemaining.toLocaleString()})`,
-      `Package: ${u.quota.packageUsed.toLocaleString()}/${u.quota.packageTotal.toLocaleString()} used (${Math.round(u.quota.packageUsedPercent)}%), resets ${reset}`,
-      `Recent point spend: ${u.spend.points.toFixed(2)} over ${u.spend.entries} entries; today ${u.spend.today.toFixed(2)}`,
-      `By model: ${u.spend.byModel.map((m) => `${m.name} ${m.points.toFixed(2)}`).join(', ') || 'none'}`,
-      `Token counts: not exposed by Doubao ACP; points are the token-derived quota metric`
+      `套餐：${u.quota.plan || '未知'}`,
+      `剩余：${u.quota.remaining.toLocaleString()}（套餐 ${u.quota.packageRemaining.toLocaleString()} + 赠送 ${u.quota.giftRemaining.toLocaleString()}）`,
+      `套餐已用：${u.quota.packageUsed.toLocaleString()}/${u.quota.packageTotal.toLocaleString()}（${Math.round(u.quota.packageUsedPercent)}%），刷新时间 ${reset}`,
+      `近 30 天：${u.spend.points.toFixed(2)} 点 / ${u.spend.entries} 条；今日 ${u.spend.today.toFixed(2)} 点`,
+      `按模型：${u.spend.byModel.map((m) => `${m.name} ${m.points.toFixed(2)}`).join('，') || '无'}`,
+      '原始 token 数：豆包 ACP 未透出；点数即按 token 折算的额度指标'
     ].join('\n')
   })
 
@@ -483,14 +483,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     .then((s) =>
       orca.host.call('statusBar.update', {
         id: 'doubao-status',
-        text: s.bridge.active && s.auth.state === 'ok' ? 'Doubao OK' : 'Doubao',
+        text: s.bridge.active && s.auth.state === 'ok' ? '豆包 OK' : '豆包',
         tone: s.bridge.active && s.auth.state === 'ok' ? 'success' : 'warning',
-        tooltip: s.bridge.active ? 'Doubao ACP bridge is wired' : 'Doubao ACP bridge is not wired'
+        tooltip: s.bridge.active ? '豆包 ACP 桥接已接管 Kimi 槽位' : '豆包 ACP 桥接尚未接管'
       })
     )
     .catch(() => undefined)
 
   void pushUsageStatus(true).catch(() => undefined)
+  // The status-bar slot may not be registered yet when the worker activates
+  // during a plugin reload. Retry once the host has painted its chrome.
+  for (const delay of [1500, 8000, 30000]) {
+    const timer = setTimeout(() => void pushUsageStatus(false).catch(() => undefined), delay)
+    timer.unref?.()
+  }
   const usageTimer = setInterval(() => void pushUsageStatus(false).catch(() => undefined), 10 * 60 * 1000)
   usageTimer.unref?.()
 

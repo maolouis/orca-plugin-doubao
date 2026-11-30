@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "doubao-acp",
-  "name": "Doubao ACP Bridge",
-  "version": "0.3.0",
-  "description": "Unofficial bridge for the Doubao CLI's ACP server: status, one-click install/repair, rollback and logs. Not affiliated with ByteDance.",
+  "name": "豆包 ACP 桥接",
+  "version": "0.3.1",
+  "description": "非官方桥接：把豆包 CLI 的 ACP 服务接到 Orca，提供状态、安装/修复、回滚、日志、额度与思考强度。与字节跳动无关。",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.248"
@@ -15,7 +15,7 @@
     "panels": [
       {
         "id": "doubao-acp",
-        "title": "Doubao ACP",
+        "title": "豆包 ACP",
         "icon": "bot",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -24,10 +24,10 @@
     "statusBarItems": [
       {
         "id": "doubao-status",
-        "text": "Doubao",
+        "text": "豆包",
         "icon": "bot",
         "tone": "neutral",
-        "tooltip": "Doubao ACP bridge status",
+        "tooltip": "豆包 ACP 桥接状态",
         "command": "doubao.check"
       },
       {
@@ -35,35 +35,35 @@
         "text": "豆包 —",
         "icon": "gauge",
         "tone": "neutral",
-        "tooltip": "Doubao subscription quota",
+        "tooltip": "豆包订阅额度",
         "command": "doubao.usage"
       }
     ],
     "commands": [
       {
         "id": "doubao.check",
-        "title": "Doubao ACP: check bridge status",
+        "title": "豆包 ACP：检查桥接状态",
         "when": "global"
       },
       {
         "id": "doubao.usage",
-        "title": "Doubao ACP: quota and usage",
+        "title": "豆包 ACP：额度与用量",
         "when": "global"
       },
       {
         "id": "doubao.install",
-        "title": "Doubao ACP: install / repair bridge",
+        "title": "豆包 ACP：安装 / 修复桥接",
         "when": "global"
       }
     ],
     "settings": [
       {
         "key": "shimDir",
-        "title": "Shim folder",
+        "title": "Shim 目录",
         "type": "string",
         "default": "",
         "placeholder": "%LOCALAPPDATA%\\doubao-acp\\bin",
-        "description": "Where doubao-acp-shim.exe is installed. Leave empty for the default folder."
+        "description": "doubao-acp-shim.exe 的安装目录。留空使用默认目录。"
       }
     ]
   },

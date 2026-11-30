@@ -22,11 +22,11 @@ from datetime import datetime
 from pathlib import Path
 
 LABELS = {
-    "low": "Low",
-    "medium": "Medium",
-    "high": "High",
-    "xhigh": "Extra high",
-    "max": "Maximum",
+    "low": "低",
+    "medium": "中",
+    "high": "高",
+    "xhigh": "极高",
+    "max": "最高",
 }
 
 
