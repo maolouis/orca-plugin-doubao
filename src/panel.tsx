@@ -1,6 +1,6 @@
 // Doubao ACP Bridge panel: status, one-click install/repair, rollback, logs.
 // No build step: Orca strips types and compiles JSX when the panel loads.
-import { atom, Badge, Button, Card, Heading, plugin, read, Row, set, Spinner, Stack, Text, type PanelContext } from 'orca'
+import { atom, Badge, Box, Button, Card, Collapsible, Heading, plugin, read, Row, set, Spinner, Stack, Table, Text, type PanelContext } from 'orca'
 import type { DoubaoStatus, DoubaoUsage } from './protocol'
 
 const status = atom<DoubaoStatus | null>(null)
@@ -9,6 +9,8 @@ const busy = atom<string | null>(null)
 const message = atom<string>('')
 const logs = atom<string>('')
 const confirmingRestore = atom<boolean>(false)
+const modelRange = atom<'today' | '30d'>('30d')
+const detailOpen = atom<boolean>(false)
 
 function tone(ok: boolean): 'success' | 'danger' {
   return ok ? 'success' : 'danger'
@@ -26,10 +28,11 @@ async function refresh(force = true): Promise<void> {
   }
 }
 
-async function refreshUsage(force = true): Promise<void> {
+async function refreshUsage(force = true, signal?: AbortSignal): Promise<void> {
   try {
-    set(usage, await plugin.request('doubao.usage', { force }))
+    set(usage, await plugin.request('doubao.usage', { force }, signal ? { signal } : undefined))
   } catch (error) {
+    if (signal?.aborted) return
     set(message, error instanceof Error ? error.message : String(error))
   }
 }
@@ -78,10 +81,238 @@ async function showLogs(): Promise<void> {
   }
 }
 
+type ChartTone = 'accent' | 'success' | 'warning' | 'danger' | 'neutral'
+type ChartFill = ChartTone | 'none'
+
+function dayTone(points: number, peak: number): ChartFill {
+  if (points <= 0) return 'none'
+  const ratio = points / (peak > 0 ? peak : 1)
+  if (ratio >= 0.8) return 'danger'
+  if (ratio >= 0.5) return 'warning'
+  if (ratio >= 0.25) return 'success'
+  return 'accent'
+}
+
+function UsageDailyChart({ spend }: { spend: DoubaoUsage['spend'] }) {
+  const max = spend.peak > 0 ? spend.peak : 1
+  const first = spend.daily[0]?.date.slice(5).replace('-', '/') ?? ''
+  const last = spend.daily[spend.daily.length - 1]?.date.slice(5).replace('-', '/') ?? ''
+  return (
+    <Stack gap="xs">
+      <Row justify="between">
+        <Text muted size="xs">每日消耗（点）</Text>
+        <Text muted size="xs">峰值 {spend.peak.toFixed(2)}</Text>
+      </Row>
+      <Box direction="row" align="end" gap="xs" height={64} background="muted" radius="md">
+        {spend.daily.map((day) => (
+          <Box
+            key={day.date}
+            grow
+            height={day.points > 0 ? Math.max(2, Math.round((day.points / max) * 60)) : 0}
+            background={dayTone(day.points, max)}
+            radius="sm"
+          />
+        ))}
+      </Box>
+      <Row justify="between">
+        <Text muted size="xs">{first}</Text>
+        <Text muted size="xs">{last}</Text>
+      </Row>
+      <Row gap="xs" align="center">
+        {(['accent', 'success', 'warning', 'danger'] as const).map((tone) => (
+          <Box key={tone} width={6} height={6} radius="sm" background={tone} />
+        ))}
+        <Text muted size="xs">低 → 高（相对峰值）</Text>
+      </Row>
+    </Stack>
+  )
+}
+
+type ModelSlice = { name: string; points: number; tone: ChartTone }
+
+function modelSlices(models: DoubaoUsage['spend']['byModel']): ModelSlice[] {
+  const palette = ['accent', 'success', 'warning', 'danger'] as const
+  const total = models.reduce((sum, model) => sum + model.points, 0)
+  if (total <= 0) return []
+  const slices: ModelSlice[] = models
+    .filter((model) => model.points > 0)
+    .slice(0, 4)
+    .map((model, index) => ({ name: model.name || '未命名', points: model.points, tone: palette[index] }))
+  const rest = models.slice(4).reduce((sum, model) => sum + model.points, 0)
+  if (rest > 0) slices.push({ name: '其他', points: rest, tone: 'neutral' })
+  return slices
+}
+
+/** Detail tables behind the charts: daily totals, model totals, and recent entries. */
+function UsageDetail({ spend, models, label }: { spend: DoubaoUsage['spend']; models: DoubaoUsage['spend']['byModel']; label: string }) {
+  const total = models.reduce((sum, model) => sum + model.points, 0)
+  const dayRows = [...spend.daily].reverse().map((day) => ({
+    key: day.date,
+    cells: {
+      date: day.date.slice(5).replace('-', '/'),
+      points: day.points.toFixed(2),
+      share: spend.points > 0 ? `${((day.points / spend.points) * 100).toFixed(1)}%` : '—'
+    }
+  }))
+  const modelRows = models
+    .filter((model) => model.points > 0)
+    .map((model, index) => ({
+      key: `${model.name}-${index}`,
+      cells: {
+        model: model.name || '未命名',
+        points: model.points.toFixed(2),
+        share: total > 0 ? `${((model.points / total) * 100).toFixed(1)}%` : '—'
+      }
+    }))
+  const recentRows = (spend.recent ?? []).map((entry, index) => ({
+    key: `${entry.at}-${index}`,
+    cells: {
+      time: new Date(entry.at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }),
+      model: entry.model || '未命名',
+      points: entry.points.toFixed(2)
+    }
+  }))
+  return (
+    <Stack gap="md">
+      <Stack gap="xs">
+        <Row justify="between" align="center">
+          <Text size="sm" weight="semibold">每日用量</Text>
+          <Text muted size="xs">近 30 天合计 {spend.points.toFixed(2)} 点</Text>
+        </Row>
+        <Table
+          label="每日用量明细"
+          columns={[
+            { key: 'date', label: '日期', width: 'sm' },
+            { key: 'points', label: '点数', width: 'sm', align: 'end' },
+            { key: 'share', label: '占比', width: 'sm', align: 'end', hideBelow: 'sm' }
+          ]}
+          rows={dayRows}
+          maxHeight="md"
+          emptyText="暂无每日明细"
+        />
+      </Stack>
+      <Stack gap="xs">
+        <Row justify="between" align="center">
+          <Text size="sm" weight="semibold">按模型（{label}）</Text>
+          <Text muted size="xs">合计 {total.toFixed(2)} 点</Text>
+        </Row>
+        <Table
+          label="按模型用量明细"
+          columns={[
+            { key: 'model', label: '模型' },
+            { key: 'points', label: '点数', width: 'sm', align: 'end' },
+            { key: 'share', label: '占比', width: 'sm', align: 'end', hideBelow: 'sm' }
+          ]}
+          rows={modelRows}
+          maxHeight="md"
+          emptyText={`暂无${label}模型明细`}
+        />
+      </Stack>
+      <Stack gap="xs">
+        <Row justify="between" align="center">
+          <Text size="sm" weight="semibold">最近记录</Text>
+          <Text muted size="xs">最多显示 80 条</Text>
+        </Row>
+        <Table
+          label="最近用量记录"
+          columns={[
+            { key: 'time', label: '时间', width: 'sm' },
+            { key: 'model', label: '模型' },
+            { key: 'points', label: '点数', width: 'sm', align: 'end' }
+          ]}
+          rows={recentRows}
+          maxHeight="md"
+          emptyText="暂无用量记录"
+        />
+      </Stack>
+    </Stack>
+  )
+}
+
+/** A compact pixel pie/donut: no prototype chart component is exposed by Orca panels. */
+function ModelPie({ models, label }: { models: DoubaoUsage['spend']['byModel']; label: string }) {
+  const slices = modelSlices(models)
+  if (slices.length === 0) return <Text muted size="xs">暂无{label}模型明细</Text>
+  const total = slices.reduce((sum, slice) => sum + slice.points, 0)
+  const radius = 7.2
+  const inner = 0.6
+  const rows: any[] = []
+  for (let row = 0; row < 15; row++) {
+    const cells: any[] = []
+    for (let col = 0; col < 15; col++) {
+      const x = col - 7
+      const y = row - 7
+      const distance = Math.sqrt(x * x + y * y)
+      let fill: ChartFill = 'none'
+      if (distance <= radius && distance >= inner) {
+        const angle = Math.atan2(y, x) < 0 ? Math.atan2(y, x) + Math.PI * 2 : Math.atan2(y, x)
+        let cursor = 0
+        for (const slice of slices) {
+          cursor += (slice.points / total) * Math.PI * 2
+          if (angle <= cursor + 1e-9) {
+            fill = slice.tone
+            break
+          }
+        }
+      }
+      cells.push(<Box key={`${row}-${col}`} width={5} height={5} radius="none" background={fill} />)
+    }
+    rows.push(
+      <Box key={row} direction="row" gap="none">
+        {cells}
+      </Box>
+    )
+  }
+  return (
+    <Row gap="md" align="start">
+      <Box
+        direction="column"
+        align="center"
+        justify="center"
+        width={80}
+        height={80}
+        radius="full"
+        border="neutral"
+        background="muted"
+        shrink={false}
+      >
+        <Stack gap="none">{rows}</Stack>
+      </Box>
+      <Stack gap="xs">
+        {slices.map((slice) => (
+          <Row key={slice.name} gap="xs" align="center">
+            <Box width={8} height={8} radius="sm" background={slice.tone} />
+            <Box grow>
+              <Text size="xs" tone={slice.tone} truncate>
+                {slice.name}
+              </Text>
+            </Box>
+            <Text muted size="xs">
+              {slice.points.toFixed(2)} 点
+            </Text>
+            <Text muted size="xs">
+              {((slice.points / total) * 100).toFixed(1)}%
+            </Text>
+          </Row>
+        ))}
+      </Stack>
+    </Row>
+  )
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('doubao.changed', (payload) => set(status, payload)))
+  ctx.subscriptions.push(plugin.on('doubao.usageChanged', (payload) => set(usage, payload)))
   void refresh(false)
   void refreshUsage(false)
+  // The worker caches usage for 5 minutes, so a one-minute tick keeps the
+  // visible panel within one cache window without hitting the quota API on
+  // every tick. Hidden panels are skipped.
+  const usageTimer = setInterval(() => {
+    if (ctx.signal.aborted || !read(ctx.visible)) return
+    void refreshUsage(false, ctx.signal)
+  }, 60_000)
+  ctx.subscriptions.push({ dispose: () => clearInterval(usageTimer) })
 }
 
 export default function Panel() {
@@ -91,6 +322,8 @@ export default function Panel() {
   const note = read(message)
   const logText = read(logs)
   const confirming = read(confirmingRestore)
+  const mr = read(modelRange)
+  const detail = read(detailOpen)
   const ready = s !== null && s.bridge.active && s.auth.state === 'ok'
 
   return (
@@ -104,40 +337,6 @@ export default function Panel() {
         <Spinner label="正在检查豆包 CLI 和 ACP 桥接" />
       ) : (
         <Stack gap="sm">
-          <Card title="豆包 CLI">
-            <Stack gap="xs">
-              <Row justify="between">
-                <Text size="sm">可执行文件</Text>
-                <Badge tone={tone(s.cli.exists)}>{s.cli.exists ? '已找到' : '缺失'}</Badge>
-              </Row>
-              <Text muted size="xs">{s.cli.path}</Text>
-              <Row justify="between">
-                <Text size="sm">登录</Text>
-                <Badge tone={s.auth.state === 'ok' ? 'success' : s.auth.state === 'failed' ? 'danger' : 'neutral'}>
-                  {s.auth.state === 'ok' ? '已验证' : s.auth.state === 'failed' ? '失败' : '未知'}
-                </Badge>
-              </Row>
-              <Text muted size="xs">{s.auth.detail}</Text>
-            </Stack>
-          </Card>
-
-          <Card title="ACP 桥接">
-            <Stack gap="xs">
-              <Row justify="between">
-                <Text size="sm">Shim 二进制</Text>
-                <Badge tone={tone(s.shim.exists)}>{s.shim.exists ? `${Math.round(s.shim.bytes / 1024)} KB` : '缺失'}</Badge>
-              </Row>
-              <Text muted size="xs">{s.shim.path}</Text>
-              <Row justify="between">
-                <Text size="sm">Kimi 槽位接管</Text>
-                <Badge tone={tone(s.bridge.active)}>{s.bridge.active ? '已接管' : '未接管'}</Badge>
-              </Row>
-              <Text muted size="xs">{s.bridge.note}</Text>
-              {s.bridge.override ? <Text muted size="xs">当前值: {s.bridge.override}</Text> : null}
-              <Text muted size="xs">思考强度在输入框的“模型”按钮里选择，插件会把档位同步给豆包。</Text>
-            </Stack>
-          </Card>
-
           <Card title="额度与用量">
             {u === null ? (
               <Spinner label="正在读取豆包额度" />
@@ -176,15 +375,80 @@ export default function Panel() {
                     {u.spend.points.toFixed(2)} 点 / {u.spend.entries} 条
                   </Text>
                 </Row>
-                <Text muted size="xs">
-                  今日 {u.spend.today.toFixed(2)} 点。按模型：{u.spend.byModel.map((m) => `${m.name} ${m.points.toFixed(2)}`).join(' · ') || '无'}
-                </Text>
+                {u.spend.daily.length > 0 ? <UsageDailyChart spend={u.spend} /> : <Text muted size="xs">暂无每日明细</Text>}
+                <Row justify="between" align="center">
+                  <Text muted size="xs">按模型点数与占比</Text>
+                  <Row gap="xs">
+                    <Button
+                      size="sm"
+                      variant={mr === 'today' ? 'solid' : 'ghost'}
+                      onPress={() => set(modelRange, 'today')}
+                    >
+                      每日
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={mr === '30d' ? 'solid' : 'ghost'}
+                      onPress={() => set(modelRange, '30d')}
+                    >
+                      近 30 天
+                    </Button>
+                  </Row>
+                </Row>
+                <ModelPie models={mr === 'today' ? u.spend.todayByModel : u.spend.byModel} label={mr === 'today' ? '每日' : '近 30 天'} />
+                <Collapsible
+                  title="用量明细"
+                  description="每日、模型与最近记录"
+                  open={detail}
+                  onChange={(open) => set(detailOpen, open)}
+                >
+                  <UsageDetail
+                    spend={u.spend}
+                    models={mr === 'today' ? u.spend.todayByModel : u.spend.byModel}
+                    label={mr === 'today' ? '每日' : '近 30 天'}
+                  />
+                </Collapsible>
+                <Text muted size="xs">今日 {u.spend.today.toFixed(2)} 点</Text>
                 <Text muted size="xs">{u.tokenNote}</Text>
                 <Button variant="ghost" icon="refresh" onPress={() => void refreshUsage(true)} disabled={b !== null}>
                   刷新额度
                 </Button>
               </Stack>
             )}
+          </Card>
+
+          <Card title="豆包 CLI">
+            <Stack gap="xs">
+              <Row justify="between">
+                <Text size="sm">可执行文件</Text>
+                <Badge tone={tone(s.cli.exists)}>{s.cli.exists ? '已找到' : '缺失'}</Badge>
+              </Row>
+              <Text muted size="xs">{s.cli.path}</Text>
+              <Row justify="between">
+                <Text size="sm">登录</Text>
+                <Badge tone={s.auth.state === 'ok' ? 'success' : s.auth.state === 'failed' ? 'danger' : 'neutral'}>
+                  {s.auth.state === 'ok' ? '已验证' : s.auth.state === 'failed' ? '失败' : '未知'}
+                </Badge>
+              </Row>
+              <Text muted size="xs">{s.auth.detail}</Text>
+            </Stack>
+          </Card>
+
+          <Card title="ACP 桥接">
+            <Stack gap="xs">
+              <Row justify="between">
+                <Text size="sm">Shim 二进制</Text>
+                <Badge tone={tone(s.shim.exists)}>{s.shim.exists ? `${Math.round(s.shim.bytes / 1024)} KB` : '缺失'}</Badge>
+              </Row>
+              <Text muted size="xs">{s.shim.path}</Text>
+              <Row justify="between">
+                <Text size="sm">Kimi 槽位接管</Text>
+                <Badge tone={tone(s.bridge.active)}>{s.bridge.active ? '已接管' : '未接管'}</Badge>
+              </Row>
+              <Text muted size="xs">{s.bridge.note}</Text>
+              {s.bridge.override ? <Text muted size="xs">当前值: {s.bridge.override}</Text> : null}
+              <Text muted size="xs">思考强度在输入框的“模型”按钮里选择，插件会把档位同步给豆包。</Text>
+            </Stack>
           </Card>
 
           <Row gap="xs" wrap>

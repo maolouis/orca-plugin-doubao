@@ -85,7 +85,9 @@ The plugin adds a second status-bar item, **豆包**, next to the bridge status.
 
 - Remaining points, split into package and gift quota.
 - Package used / total and the next refresh time.
-- Point spend in the last ~30 days, entry count, today's spend, and spend by model.
+- Point spend in the last ~30 days, entry count, today's spend, spend by model, and a 30-day daily bar chart (one bar per local day, zero-use days included). The model pie legend shows each model's point total as well as its percentage.
+- An expandable **用量明细** section under the charts: a 30-row daily table (date, points, share), a model table whose range follows the **每日 / 近 30 天** switch, and a newest-first table of up to 80 point-consuming entries.
+- While the panel is visible it checks for fresh usage every minute; the worker caches the quota response for 5 minutes, so at most one upstream API refresh happens per cache window. Hidden panels pause, and **刷新额度** still forces an immediate refresh.
 - A short note that Doubao does not expose raw token counts to ACP; its quota is the token-derived point pool.
 
 The data comes from the same signed-in Doubao account as the CLI, through two desktop-web endpoints:
@@ -149,7 +151,7 @@ gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c
 
 思考强度直接用输入框里的 **模型** 按钮选：按钮会同时显示模型和当前档位（低 / 中 / 高 / 极高 / 最高），选完下一轮对话生效，不用重启 Orca；当前模型不支持的档位会自动退到最高可用档。插件面板不再单独放思考强度卡片。Orca 原生模型选择器只有在 `agent-model-catalog.db` 里带有每个模型的 `efforts` 时才会显示思考强度；运行 `py -3 tools/patch-orca-effort-catalog.py` 会把 `doubao model list --json` 的 17 个模型档位写进 catalog（先备份），重启 Orca 后即可在原生选择器里选。原生菜单的档位文案来自 Orca 自带中文语言包，而插件语言包只对市场安装生效；本地开发插件要再跑一次 `py -3 tools/patch-orca-locale-zh.py`（会备份原文件），然后完全退出并重开 Orca，原生菜单才会显示“低 / 中 / 高 / 极高 / 最高”。
 
-状态栏的 **豆包 2.3k** 是订阅额度剩余点数；点开面板的 **额度与用量** 可以看到套餐/赠送余额、已用比例、刷新时间，以及近 30 天按模型统计的点数消耗。额度不是原始 token：豆包 ACP 不透出 `context_window_usage`，接口也只返回“按 token 折算”的点数。
+状态栏的 **豆包 2.3k** 是订阅额度剩余点数；点开面板的 **额度与用量** 可以看到套餐/赠送余额、已用比例、刷新时间，以及近 30 天按本地日期聚合的每日彩色柱状图（柱高表示点数，颜色表示相对峰值；没有消耗的日期也会保留）和按模型拆分的饼图。模型饼图可在 **每日** 与 **近 30 天** 两种口径间切换。额度不是原始 token：豆包 ACP 不透出 `context_window_usage`，接口也只返回“按 token 折算”的点数。
 
 Cookie 失效时，用管理员 PowerShell 运行 `tools\refresh-doubao-cookie.ps1`，它会用 VSS 快照读取豆包桌面端的登录 Cookie，解密后写到 `%LOCALAPPDATA%\doubao-acp\doubao-cookie.txt`；这个文件等同登录凭证，不要提交到 Git。
 

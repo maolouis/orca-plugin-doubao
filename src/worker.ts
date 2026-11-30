@@ -19,8 +19,8 @@ const DEFAULT_SHIM_DIR = join(LOCALAPPDATA, 'doubao-acp', 'bin')
 const SHIM_NAME = 'doubao-acp-shim.exe'
 const SHIM_ASSET = join('assets', SHIM_NAME)
 /** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch the pinned release asset. */
-const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.2/doubao-acp-shim.exe'
-const SHIM_SHA256 = '682ba10f7de541f6294a405c3a8ec00c950f207b0fc2dc41c4039b15d4c0f30c'
+const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.3/doubao-acp-shim.exe'
+const SHIM_SHA256 = 'd85dbe6e50a3e46028b9a092409aabc26082e5807d81b69198e37791cc971259'
 const EFFORT_NAME = 'doubao-acp-effort.txt'
 const EFFORT_VALUES = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 const EFFORT_LABELS: Record<string, string> = {
@@ -215,6 +215,12 @@ function amount(value: unknown): number {
   return Number.isFinite(n) ? n : 0
 }
 
+/** Local calendar date, so the chart's day boundaries match the person's clock. */
+function dayKey(at: number): string {
+  const d = new Date(at)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
 function compact(value: number): string {
   if (value >= 10000) return `${(value / 10000).toFixed(1)}w`
   if (value >= 1000) return `${(value / 1000).toFixed(1)}k`
@@ -237,7 +243,7 @@ function emptyUsage(error: string): DoubaoUsage {
       resetAt: null,
       buckets: []
     },
-    spend: { points: 0, entries: 0, from: null, to: null, hasMore: false, today: 0, byModel: [], bySource: [] },
+    spend: { points: 0, entries: 0, from: null, to: null, hasMore: false, today: 0, todayByModel: [], daily: [], peak: 0, recent: [], byModel: [], bySource: [] },
     tokenNote: TOKEN_NOTE
   }
 }
@@ -318,7 +324,31 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     }
     const dayStart = new Date()
     dayStart.setHours(0, 0, 0, 0)
-    const today = entries.filter((entry: { at: number }) => entry.at >= dayStart.getTime()).reduce((sum: number, entry: { points: number }) => sum + entry.points, 0)
+    const todayEntries = entries.filter((entry: { at: number }) => entry.at >= dayStart.getTime())
+    const today = todayEntries.reduce((sum: number, entry: { points: number }) => sum + entry.points, 0)
+    const todayByModelMap = new Map<string, number>()
+    for (const entry of todayEntries) {
+      todayByModelMap.set(entry.model, (todayByModelMap.get(entry.model) ?? 0) + entry.points)
+    }
+    const dailyMap = new Map<string, number>()
+    for (const entry of entries) {
+      if (entry.at <= 0) continue
+      const key = dayKey(entry.at)
+      dailyMap.set(key, (dailyMap.get(key) ?? 0) + entry.points)
+    }
+    const daily: Array<{ date: string; points: number }> = []
+    for (let offset = 29; offset >= 0; offset--) {
+      const d = new Date(dayStart)
+      d.setDate(dayStart.getDate() - offset)
+      const key = dayKey(d.getTime())
+      daily.push({ date: key, points: dailyMap.get(key) ?? 0 })
+    }
+    const peak = daily.reduce((max: number, day: { points: number }) => Math.max(max, day.points), 0)
+    const recent = [...entries]
+      .filter((entry: { at: number }) => entry.at > 0)
+      .sort((a: { at: number }, b: { at: number }) => b.at - a.at)
+      .slice(0, 80)
+      .map((entry: { at: number; model: string; points: number }) => ({ at: entry.at, model: entry.model, points: entry.points }))
     const usage: DoubaoUsage = {
       checkedAt: Date.now(),
       ok: true,
@@ -340,6 +370,12 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
         to: entries.length ? Math.max(...entries.map((entry: { at: number }) => entry.at)) : null,
         hasMore: Boolean(timeline?.has_more),
         today,
+        todayByModel: [...todayByModelMap.entries()]
+          .map(([name, points]) => ({ name, points }))
+          .sort((a, b) => b.points - a.points),
+        daily,
+        peak,
+        recent,
         byModel: [...byModelMap.entries()]
           .map(([name, points]) => ({ name, points }))
           .sort((a, b) => b.points - a.points),
@@ -367,6 +403,11 @@ async function pushUsageStatus(force = false): Promise<DoubaoUsage> {
     ? `豆包额度：剩余 ${usage.quota.remaining.toLocaleString()}（${usage.quota.plan}）；套餐 ${usage.quota.packageUsed.toLocaleString()}/${usage.quota.packageTotal.toLocaleString()}（已用 ${Math.round(usage.quota.packageUsedPercent)}%）；赠送剩余 ${usage.quota.giftRemaining.toLocaleString()}；今日 ${usage.spend.today.toFixed(2)} 点`
     : `豆包额度不可用：${usage.error ?? '未知错误'}`
   await api.host.call('statusBar.update', { id: 'doubao-quota', text, tone, tooltip }).catch(() => undefined)
+  try {
+    api.panels.post('doubao.usageChanged', usage)
+  } catch {
+    // The panel may be closed; the status bar update is still useful.
+  }
   return usage
 }
 
@@ -480,7 +521,15 @@ async function patchOverride(next: string | null): Promise<DoubaoAction> {
 export default function activate(orca: OrcaWorkerApi): void {
   api = orca
   orca.panels.handle('doubao.status', async (input) => buildStatus(input?.force === true))
-  orca.panels.handle('doubao.usage', async (input) => buildUsage(input?.force === true))
+  orca.panels.handle('doubao.usage', async (input) => {
+    const usage = await buildUsage(input?.force === true)
+    try {
+      orca.panels.post('doubao.usageChanged', usage)
+    } catch {
+      // No panel is subscribed right now.
+    }
+    return usage
+  })
 
   orca.commands.register('doubao.check', async () => {
     const s = await buildStatus(true)

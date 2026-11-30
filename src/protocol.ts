@@ -49,6 +49,13 @@ export type DoubaoUsage = {
     to: number | null
     hasMore: boolean
     today: number
+    /** Today's points grouped by model, newest snapshot at read time. */
+    todayByModel: Array<{ name: string; points: number }>
+    /** Last 30 local days, oldest first, including zero-use days. */
+    daily: Array<{ date: string; points: number }>
+    peak: number
+    /** Newest point-consuming entries, capped by the worker for the detail table. */
+    recent: Array<{ at: number; model: string; points: number }>
     byModel: Array<{ name: string; points: number }>
     bySource: Array<{ name: string; points: number }>
   }
@@ -74,5 +81,6 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'doubao.changed': DoubaoStatus
+    'doubao.usageChanged': DoubaoUsage
   }
 }
