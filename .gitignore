@@ -3,3 +3,4 @@ node_modules/
 logs/
 *.log
 doubao-cookie.txt
+assets/*.exe

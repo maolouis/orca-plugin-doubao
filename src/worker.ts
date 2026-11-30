@@ -18,6 +18,9 @@ const DOUBAO_EXE = join(LOCALAPPDATA, 'doubao_cli', 'app', 'current', 'doubao.ex
 const DEFAULT_SHIM_DIR = join(LOCALAPPDATA, 'doubao-acp', 'bin')
 const SHIM_NAME = 'doubao-acp-shim.exe'
 const SHIM_ASSET = join('assets', SHIM_NAME)
+/** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch the pinned release asset. */
+const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.2/doubao-acp-shim.exe'
+const SHIM_SHA256 = '682ba10f7de541f6294a405c3a8ec00c950f207b0fc2dc41c4039b15d4c0f30c'
 const EFFORT_NAME = 'doubao-acp-effort.txt'
 const EFFORT_VALUES = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 const EFFORT_LABELS: Record<string, string> = {
@@ -378,18 +381,36 @@ function backupDb(): string {
   return dir
 }
 
+/** Orca's catalog forbids binaries in the tagged tree; fetch the pinned release asset instead. */
+async function downloadShim(): Promise<Uint8Array> {
+  const response = await fetch(SHIM_RELEASE_URL)
+  if (!response.ok) throw new Error(`HTTP ${response.status} from GitHub Releases`)
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  const hash = createHash('sha256').update(bytes).digest('hex')
+  if (hash !== SHIM_SHA256) throw new Error(`SHA-256 mismatch: got ${hash}`)
+  return bytes
+}
+
 /** Replace the shim even when an Orca chat still holds the old exe open. */
-function installShim(asset: string, dest: string): string[] {
+async function installShim(asset: string | null, dest: string): Promise<string[]> {
   const steps: string[] = []
+  let bytes: Uint8Array
+  if (asset !== null) {
+    bytes = readFileSync(asset)
+    steps.push(`使用随包 Shim：${asset}`)
+  } else {
+    bytes = await downloadShim()
+    steps.push('已从 GitHub Release 下载 Shim，SHA-256 校验通过')
+  }
   try {
-    copyFileSync(asset, dest)
+    writeFileSync(dest, bytes)
     steps.push(`已安装 Shim：${dest}`)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw error
     const old = `${dest}.old-${Date.now()}`
     renameSync(dest, old)
-    copyFileSync(asset, dest)
+    writeFileSync(dest, bytes)
     steps.push(`已安装 Shim：${dest}`)
     steps.push(`旧 Shim 正在被占用，已改名到 ${old}。重启 Orca 或开一个新聊天即可使用新桥接。`)
   }
@@ -401,10 +422,22 @@ async function patchOverride(next: string | null): Promise<DoubaoAction> {
   if (!existsSync(DB)) return { ok: false, steps: ['未找到 Orca 的 profile-state.db；请先打开一次 Orca'] }
   const dir = pluginDir()
   const asset = join(dir, SHIM_ASSET)
+  const bundled = existsSync(asset)
   if (next !== null) {
-    if (!existsSync(asset)) return { ok: false, steps: [`插件缺少自带的 Shim：${asset}`] }
     mkdirSync(dirname(next), { recursive: true })
-    steps.push(...installShim(asset, next))
+    try {
+      steps.push(...(await installShim(bundled ? asset : null, next)))
+    } catch (error) {
+      return {
+        ok: false,
+        steps: [
+          ...steps,
+          `安装 Shim 失败：${error instanceof Error ? error.message : String(error)}`,
+          `下载地址：${SHIM_RELEASE_URL}`,
+          '也可以在本地用 gcc 编译 shim/shim.c，放到上方 assets 路径后再点一次安装。'
+        ]
+      }
+    }
   }
 
   const backup = backupDb()

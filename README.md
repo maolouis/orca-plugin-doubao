@@ -25,6 +25,7 @@ Everything else — `initialize`, `session/new`, `session/prompt`, streaming upd
 - Orca **1.4.248** or newer (Windows; the main flow was validated on 1.4.280).
 - The Doubao CLI installed and logged in (`doubao login --qr=png`).
 - Windows x64. The shim binary and its source are Windows-specific (Win32 `CreateProcess` + pipes).
+- Network access to GitHub Releases on first install. Orca's catalog rejects executables inside the tagged commit, so the plugin downloads the pinned `doubao-acp-shim.exe` asset and checks its SHA-256. A locally built `assets/doubao-acp-shim.exe` is used when present.
 
 ## Install
 
@@ -44,7 +45,7 @@ $orca = "$env:LOCALAPPDATA\Programs\Orca\resources\bin\orca.exe"
 Then:
 
 1. Open the **Doubao ACP** panel in the right sidebar.
-2. Click **Install / repair bridge** — it copies the bundled shim and points Orca's `agentCmdOverrides.kimi` at it. Orca's settings database is backed up first.
+2. Click **Install / repair bridge** — it downloads the pinned shim release asset (SHA-256 checked), or uses `assets/doubao-acp-shim.exe` if you built it locally, and points Orca's `agentCmdOverrides.kimi` at it. Orca's settings database is backed up first.
 3. Restart Orca.
 4. Start a chat with **Kimi**; it is answered by Doubao.
 
@@ -123,6 +124,8 @@ The script creates a temporary volume shadow copy of the drive that holds the Do
 The plugin reads only the `settings` row (`agentCmdOverrides`) and writes it back with a fresh SHA-256 and revision, exactly as Orca does. It backs up `profile-state.db`, `-wal` and `-shm` before every write.
 
 ## Build the shim yourself
+
+The built file is git-ignored; the local plugin uses it automatically instead of downloading the release asset.
 
 ```powershell
 cd shim
