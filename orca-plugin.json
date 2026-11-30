@@ -1,0 +1,52 @@
+{
+  "manifestVersion": 2,
+  "id": "doubao-acp",
+  "name": "豆包 ACP",
+  "version": "0.2.1",
+  "description": "把豆包 CLI 的 ACP 服务接进 Orca：状态诊断、一键安装/修复桥接、回退与日志。",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "doubao-acp",
+        "title": "豆包 ACP",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "doubao-status",
+        "text": "豆包",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "豆包 ACP 桥接状态",
+        "command": "doubao.check"
+      }
+    ],
+    "commands": [
+      {
+        "id": "doubao.check",
+        "title": "豆包 ACP: 检查桥接状态",
+        "when": "global"
+      },
+      {
+        "id": "doubao.install",
+        "title": "豆包 ACP: 安装 / 修复桥接",
+        "when": "global"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
