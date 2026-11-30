@@ -1,11 +1,11 @@
-// The panel <-> worker contract for the 豆包 ACP bridge plugin.
+// The panel <-> worker contract for the Doubao ACP Bridge plugin.
 export type DoubaoStatus = {
   checkedAt: number
   env: {
     cwd: string
     node: string
     pluginDir: string
-    selfUrl: string
+    shimDir: string
   }
   cli: { path: string; exists: boolean }
   auth: { state: 'ok' | 'failed' | 'unknown'; detail: string }
@@ -17,23 +17,60 @@ export type DoubaoStatus = {
     active: boolean
     note: string
   }
+  effort: {
+    current: string
+    path: string
+    note: string
+  }
   shimLog: { path: string; exists: boolean; tail: string[] }
 }
 
 export type DoubaoAction = { ok: boolean; steps: string[] }
 
+export type DoubaoUsage = {
+  checkedAt: number
+  ok: boolean
+  error?: string
+  quota: {
+    remaining: number
+    packageRemaining: number
+    giftRemaining: number
+    packageTotal: number
+    packageUsed: number
+    packageUsedPercent: number
+    plan: string
+    resetAt: number | null
+    buckets: Array<{ name: string; total: number; used: number; percent: number; endAt: number | null }>
+  }
+  spend: {
+    points: number
+    entries: number
+    from: number | null
+    to: number | null
+    hasMore: boolean
+    today: number
+    byModel: Array<{ name: string; points: number }>
+    bySource: Array<{ name: string; points: number }>
+  }
+  tokenNote: string
+}
+
 export {}
 
 declare module 'orca' {
   interface PluginRequests {
-    /** 全量状态：CLI、登录、shim、settings 里的桥接指向、日志尾部。force 忽略 30 秒缓存。 */
+    /** Full status: CLI, login, shim, the settings override and the log tail. `force` skips the 30 s cache. */
     'doubao.status': { input?: { force?: boolean }; output: DoubaoStatus }
-    /** 复制内置 shim 并写入 Orca 的 agentCmdOverrides（需重启 Orca 生效）。 */
+    /** Copy the bundled shim and point Orca's `agentCmdOverrides.kimi` at it (restart Orca to apply). */
     'doubao.install': { output: DoubaoAction }
-    /** 回退：删掉 agentCmdOverrides.kimi，恢复 Orca 的原始 Kimi 行为。 */
+    /** Remove `agentCmdOverrides.kimi` so Orca's original Kimi CLI comes back after a restart. */
     'doubao.restore': { output: DoubaoAction }
-    /** 读 shim 日志尾部若干行。 */
+    /** Read the last lines of shim.log. */
     'doubao.logs': { input?: { lines?: number }; output: { text: string } }
+    /** Doubao subscription quota and recent point spend. */
+    'doubao.usage': { input?: { force?: boolean }; output: DoubaoUsage }
+    /** Write the reasoning effort the shim applies before the next prompt. */
+    'doubao.effort.set': { input: { effort: string }; output: DoubaoAction }
   }
   interface PluginPanelEvents {
     'doubao.changed': DoubaoStatus

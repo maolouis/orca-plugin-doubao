@@ -1,2 +1,5 @@
 node_modules/
 .orca/
+logs/
+*.log
+doubao-cookie.txt

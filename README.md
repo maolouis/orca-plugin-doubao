@@ -1,79 +1,149 @@
-# orca-plugin-doubao
+# Doubao ACP Bridge
 
-让豆包 CLI 连接上 Orca，使高级模型能指挥低级模型干活。
+Unofficial Orca plugin that lets Orca chat with the **Doubao CLI** (`@bytedance/doubao-cli`) over ACP. It does not use an API key: the CLI signs in with your normal Doubao account and spends that account's quota.
 
-把 **豆包 CLI 的 ACP 服务** 接进 Orca 的插件：右侧栏状态面板 + 底部状态栏 + 两个命令，负责诊断、安装/修复桥接、回退和看日志。
+> Not affiliated with ByteDance. "Doubao" is used only to say what this plugin connects to.
 
-插件本身不实现 agent 协议，它管理的是这台机器上的桥接：`doubao.exe acp serve` ← `doubao-acp-shim.exe` ← Orca 的 `agentCmdOverrides.kimi`。所以在 Orca 里点 **Kimi** 聊天，实际跑的是豆包（ACP 协议，扣豆包账号额度，不需要 API key）。
+## What it does
 
-## 实机截图
+Orca has no plugin contribution point for a new chat agent yet, so this plugin wires the Doubao ACP server into Orca's built-in **Kimi** slot:
 
-右侧栏面板：CLI 找到、登录已验证、shim 246 KB、Kimi 槽位已指向 shim，整体「已接通」。
+```
+Orca chat (Kimi slot)  →  doubao-acp-shim.exe  →  doubao.exe acp serve
+```
 
-![豆包 ACP 面板](docs/shots/panel.png)
+The shim is a tiny native wrapper that fixes three protocol mismatches between Orca's ACP client and the Doubao CLI:
 
-底部状态栏显示 `豆包 ✓`：
+1. Orca calls `session/set_config_option(configId: "mode")`; Doubao only understands the standard `session/set_mode`. The shim answers Orca with a valid response and forwards the mode to Doubao.
+2. Orca restarts a child whose advertised permission mode differs from the launch mode. Doubao can only advertise `default` / `plan` / `bypass_permissions`, so the shim rewrites `currentModeId` to Orca's `auto`. Without this, Orca restarts the child and `session/load` fails with `Resource not found`.
+3. A model switch resets Doubao's reasoning effort to that model's default. Before every prompt the shim re-reads the level chosen in the panel, clamps it to what the current model supports, and calls `session/set_config_option(configId: "effort")`; it waits for that reply before forwarding the prompt so Doubao does not answer `session busy`.
 
-![状态栏](docs/shots/status-bar.png)
+Everything else — `initialize`, `session/new`, `session/prompt`, streaming updates — passes through untouched.
 
-## 安装
+## Requirements
+
+- Orca **1.4.248** or newer (Windows; the main flow was validated on 1.4.280).
+- The Doubao CLI installed and logged in (`doubao login --qr=png`).
+- Windows x64. The shim binary and its source are Windows-specific (Win32 `CreateProcess` + pipes).
+
+## Install
+
+From a catalog (once listed):
+
+```
+Settings → Plugins → Catalog sources… → add the catalog URL
+```
+
+From the repository:
 
 ```powershell
 $orca = "$env:LOCALAPPDATA\Programs\Orca\resources\bin\orca.exe"
-& $orca plugin validate .
-& $orca plugin install .
-# 首次会要 --approve <指纹>，按提示重跑
+& $orca plugin install maolouis/orca-plugin-doubao
 ```
 
-装好后：设置 → 插件 里能看到 **豆包 ACP**；右侧栏有面板；底部状态栏出现 `豆包 ✓`。
+Then:
 
-## 面板能力
+1. Open the **Doubao ACP** panel in the right sidebar.
+2. Click **Install / repair bridge** — it copies the bundled shim and points Orca's `agentCmdOverrides.kimi` at it. Orca's settings database is backed up first.
+3. Restart Orca.
+4. Start a chat with **Kimi**; it is answered by Doubao.
 
-- **豆包 CLI**：原生 exe 是否存在、登录状态（跑 `doubao auth status` 本地校验，30 秒缓存，遇到瞬时 conflict 标为“未知”而不是失败）。
-- **ACP 桥接**：shim 是否存在与大小、Orca 的 `agentCmdOverrides.kimi` 是否指向 shim。
-- **安装 / 修复桥接**：把插件内置的 `assets/doubao-acp-shim.exe` 复制到 `D:\AppData\doubao-cli\bin\`，备份 Orca 的 `profile-state.db` 后写入 override。重启 Orca 生效。
-- **回退**：二次确认后删除 `agentCmdOverrides.kimi`，重启 Orca 恢复原始 Kimi。
-- **日志**：`shim.log` 尾部 40 行。
+`Roll back` removes the override. `Logs` shows the shim's ACP traffic.
 
-命令面板里还有：
+## Settings
 
-- `豆包 ACP: 检查桥接状态`
-- `豆包 ACP: 安装 / 修复桥接`
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `shimDir` | `%LOCALAPPDATA%\doubao-acp\bin` | Where `doubao-acp-shim.exe` is installed and where its logs go. |
 
-## 目录与文件
+## Reasoning effort
 
-| 用途 | 路径 |
-| --- | --- |
-| 插件源码（本仓库） | `D:\豆包cache\Orca` · `git@github.com:maolouis/orca-plugin-doubao.git` |
-| 内置 shim | `assets\doubao-acp-shim.exe`（C 源码在 `doubao-cli-probe\shim.c`，用 MinGW 编译） |
-| 运行时 shim | `D:\AppData\doubao-cli\bin\doubao-acp-shim.exe` |
-| shim 日志 | 同目录 `shim.log` / `acp-in.log` / `acp-out.log` |
-| Orca 设置库 | `D:\AppData\orca-data\profiles\local-default\profile-state.db` |
-| 插件备份 | `D:\AppData\doubao-cli-probe\backup-*`（每次写设置前自动备份 db/wal/shm） |
+The **Reasoning effort** card in the panel writes `doubao-acp-effort.txt` next to the shim. The shim applies it before each prompt, so the next turn uses the new level without restarting Orca.
 
-已安装副本由 Orca 管在 `orca-data\plugins\local.doubao-acp\<hash>`，和本仓库是快照关系；改完源码要重新 `plugin install .` 才生效。
+- `Auto` does not override; a new session follows Doubao's own default.
+- `Low` / `Medium` / `High` / `Extra high` / `Maximum` are clamped to the levels the current model advertises. For example, `Maximum` becomes `High` on Doubao 2.1 Lite.
+- Switching models in Orca resets Doubao's effort to that model's default; the shim reapplies the panel choice before the next prompt.
 
-## 已知边界
-
-- Orca 的插件清单只支持 panels / commands / statusBarItems / hooks / mcpServers / settings 等，**没有“注册新 agent”这一类**；`agent.launch` 也只接受内置 agent id。所以豆包仍借用 `kimi` 槽位，面板标题叫“豆包 ACP”，但 Orca 聊天页签显示 Kimi。要真正出现独立的 Doubao agent，得等 Orca 开放 agent provider 贡献类型。
-- 状态栏文案在 Orca 重启后回到默认 `豆包`，worker 启动后会刷新成 `豆包 ✓`。
-- 改完源码要重新 `plugin install .`（会复用已有批准）；只想热调试用 `orca plugin dev watch .`。
-
-## 开发
+Orca's native model picker can show a reasoning-effort choice, but only when its model catalog carries per-model `efforts` metadata. Doubao publishes that list through `doubao model list --json`; this plugin ships `tools/patch-orca-effort-catalog.py` to copy it into Orca's `agent-model-catalog.db` (the database is backed up first). Run once, then restart Orca:
 
 ```powershell
-& $orca plugin validate .          # 清单与文件校验
-& $orca plugin dev watch .         # 热加载 + 日志
-& $orca plugin shot local.doubao-acp --panel doubao-acp --width 380 --out .orca\shots\panel.png
+py -3 tools/patch-orca-effort-catalog.py
 ```
 
-仓库结构：
+Without that patch, Orca's Kimi slot has no effort metadata for Doubao models, so the panel remains the reliable place to change effort. The panel and native picker write the same `doubao-acp-effort.txt`, so either path reaches the shim.
+
+## Quota and usage
+
+The plugin adds a second status-bar item, **豆包**, next to the bridge status. It shows the remaining subscription points (`2.3k`) and opens the panel's **Quota & usage** card:
+
+- Remaining points, split into package and gift quota.
+- Package used / total and the next refresh time.
+- Point spend in the last ~30 days, entry count, today's spend, and spend by model.
+- A short note that Doubao does not expose raw token counts to ACP; its quota is the token-derived point pool.
+
+The data comes from the same signed-in Doubao account as the CLI, through two desktop-web endpoints:
+
+- `POST /alice/commerce/sale/subscription/overview/` for the quota pool.
+- `POST /alice/commerce/usage/timeline/` for point-consuming entries (`category: 7`, 50 per page, followed with `cursor`).
+
+The plugin does not read the user's Doubao password. It reads one Cookie header from:
 
 ```
-orca-plugin.json      # manifest v2：panels / statusBarItems / commands
-src/worker.ts         # trusted-worker：诊断、安装/修复、回退
-src/panel.tsx         # 右侧栏面板 UI
-src/protocol.ts       # worker ↔ panel 消息类型
-assets/               # 内置 doubao-acp-shim.exe
-docs/shots/           # README 用的实机截图
+%LOCALAPPDATA%\doubao-acp\doubao-cookie.txt
 ```
+
+To create or refresh that file, run an elevated PowerShell once (the Doubao desktop app must be signed in):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\refresh-doubao-cookie.ps1
+```
+
+The script creates a temporary volume shadow copy of the drive that holds the Doubao profile, reads Chromium's cookie database from the snapshot, decrypts the `v10` values with the Windows DPAPI key in `Local State`, and writes the header. The snapshot is deleted afterwards. The cookie is a bearer credential: treat the file as a secret and do not commit it.
+
+> Exact token counts are not available: Doubao's ACP server does not forward `context_window_usage`, and the quota API has no `input_tokens` / `output_tokens` fields. The plugin reports **points**, which Doubao itself describes as the token-derived quota unit. If you need exact tokens, the CLI/ACP has to expose `ext.context_window_usage` first.
+
+## Where things live
+
+| What | Path |
+| --- | --- |
+| Shim | `%LOCALAPPDATA%\doubao-acp\bin\doubao-acp-shim.exe` |
+| Reasoning effort | `%LOCALAPPDATA%\doubao-acp\bin\doubao-acp-effort.txt` |
+| Quota cookie | `%LOCALAPPDATA%\doubao-acp\doubao-cookie.txt` |
+| Shim logs | `%LOCALAPPDATA%\doubao-acp\bin\logs\`: `shim.log`, `acp-in.log`, `acp-out.log`, `doubao-acp.err.log` |
+| Orca settings DB | `%APPDATA%\orca\profiles\local-default\profile-state.db` |
+| Orca model catalog | `%APPDATA%\orca\agent-model-catalog.db` |
+| Settings backups | `%LOCALAPPDATA%\doubao-acp\backups\` |
+
+The plugin reads only the `settings` row (`agentCmdOverrides`) and writes it back with a fresh SHA-256 and revision, exactly as Orca does. It backs up `profile-state.db`, `-wal` and `-shm` before every write.
+
+## Build the shim yourself
+
+```powershell
+cd shim
+gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c
+```
+
+`shim.c` is the entire wrapper: it spawns `doubao.exe acp serve`, relays both directions, rewrites `session/set_config_option` into `session/set_mode`, and keeps both sides' JSON-RPC ids straight. It ignores extra argv (`acp`, `--dangerously-skip-permissions`) that Orca passes to agents.
+
+## Known limits
+
+- On Orca **1.4.283**, a newly created Kimi chat can be evicted (`closeCause: evict`) right after the ACP handshake, before the first prompt is delivered. The bridge starts and the handshake completes; this is an Orca session-lifecycle change rather than a shim failure. If you hit it, use an older 1.4.28x build or the Orca CLI's terminal surface until Orca fixes the regression.
+- The chat tab still says **Kimi**; Orca's manifest has no agent contribution yet, so a plugin cannot add a "Doubao" agent.
+- Doubao ACP sessions live in memory in the CLI, so Orca is the only place that keeps the transcript. Do not expect `session/load` to work after restarting the CLI.
+- Updates of the Doubao CLI replace `%LOCALAPPDATA%\doubao_cli\app\current`; the path stays stable, so the shim keeps working.
+
+## 中文说明
+
+这是把豆包 CLI 的 ACP 服务接进 Orca 的非官方插件。Orca 的插件清单目前没有“注册新 agent”这类贡献点，所以它把豆包挂到 Orca 内置的 **Kimi** 槽位：在 Orca 里点 Kimi 聊天，实际由豆包回答，消耗豆包账号额度，不需要 API key。
+
+安装：装上插件后，右侧栏打开 **Doubao ACP**，点 **Install / repair bridge**，重启 Orca，即可在 Kimi 里和豆包对话。回退按钮会删掉 `agentCmdOverrides.kimi`，恢复 Orca 原来的 Kimi。
+
+面板里的 **Reasoning effort** 可以选择 Auto / Low / Medium / High / Extra high / Maximum：下一轮对话开始前生效，不用重启 Orca；当前模型不支持的档位会自动退到最高可用档。Orca 原生模型选择器只有在 `agent-model-catalog.db` 里带有每个模型的 `efforts` 时才会显示思考强度；运行 `py -3 tools/patch-orca-effort-catalog.py` 会把 `doubao model list --json` 的 17 个模型档位写进 catalog（先备份），重启 Orca 后即可在原生选择器里选。没有打这个补丁时，用面板调即可。
+
+状态栏的 **豆包 2.3k** 是订阅额度剩余点数；点开面板的 **Quota & usage** 可以看到套餐/赠送余额、已用比例、刷新时间，以及近 30 天按模型统计的点数消耗。额度不是原始 token：豆包 ACP 不透出 `context_window_usage`，接口也只返回“按 token 折算”的点数。
+
+Cookie 失效时，用管理员 PowerShell 运行 `tools\refresh-doubao-cookie.ps1`，它会用 VSS 快照读取豆包桌面端的登录 Cookie，解密后写到 `%LOCALAPPDATA%\doubao-acp\doubao-cookie.txt`；这个文件等同登录凭证，不要提交到 Git。
+
+## License
+
+MIT

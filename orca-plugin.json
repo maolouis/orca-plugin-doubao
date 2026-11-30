@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "doubao-acp",
-  "name": "豆包 ACP",
-  "version": "0.2.1",
-  "description": "把豆包 CLI 的 ACP 服务接进 Orca：状态诊断、一键安装/修复桥接、回退与日志。",
+  "name": "Doubao ACP Bridge",
+  "version": "0.3.0",
+  "description": "Unofficial bridge for the Doubao CLI's ACP server: status, one-click install/repair, rollback and logs. Not affiliated with ByteDance.",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.248"
@@ -15,7 +15,7 @@
     "panels": [
       {
         "id": "doubao-acp",
-        "title": "豆包 ACP",
+        "title": "Doubao ACP",
         "icon": "bot",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -24,29 +24,55 @@
     "statusBarItems": [
       {
         "id": "doubao-status",
-        "text": "豆包",
+        "text": "Doubao",
         "icon": "bot",
         "tone": "neutral",
-        "tooltip": "豆包 ACP 桥接状态",
+        "tooltip": "Doubao ACP bridge status",
         "command": "doubao.check"
+      },
+      {
+        "id": "doubao-quota",
+        "text": "豆包 —",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Doubao subscription quota",
+        "command": "doubao.usage"
       }
     ],
     "commands": [
       {
         "id": "doubao.check",
-        "title": "豆包 ACP: 检查桥接状态",
+        "title": "Doubao ACP: check bridge status",
+        "when": "global"
+      },
+      {
+        "id": "doubao.usage",
+        "title": "Doubao ACP: quota and usage",
         "when": "global"
       },
       {
         "id": "doubao.install",
-        "title": "豆包 ACP: 安装 / 修复桥接",
+        "title": "Doubao ACP: install / repair bridge",
         "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "shimDir",
+        "title": "Shim folder",
+        "type": "string",
+        "default": "",
+        "placeholder": "%LOCALAPPDATA%\\doubao-acp\\bin",
+        "description": "Where doubao-acp-shim.exe is installed. Leave empty for the default folder."
       }
     ]
   },
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
     }
   ]
 }
