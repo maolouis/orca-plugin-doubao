@@ -165,6 +165,10 @@ MIT
 
 面板里的「桥接健康」卡片汇总近 24 小时的卡顿提示、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=180s`、`abort=0`（关闭）、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
 
+## 0.3.6
+
+- 修看门狗的误报：桥接自己代答的请求（`session/delete`、`session/set_config_option` 的 mode 回包、桥接熔断时直接返回的错误）没有清掉挂起表，回合结束后看门狗仍在给这些 id 计时，30 秒后插提示、60 秒后再报一次超时。现在代答即清账，空闲时不再产出任何卡死告警。
+
 ## 0.3.5
 
 - 修 0.3.4 的启动失败：注入的 `sessionCapabilities.delete` 从布尔 `true` 改为空对象 `{}`。Orca 的 ACP schema 要求能力标记是对象，布尔值会让整个 `initialize` 回包被判为 `Invalid ACP response: initialize`，表现为「Kimi couldn't start」。

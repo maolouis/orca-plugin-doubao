@@ -472,6 +472,7 @@ static void enqueue_line(const char *payload) {
         if (request_id(payload, id, sizeof(id))) {
             /* The child cannot be brought up (it exits right after start), so answer
                instead of queueing into a void: an explicit error beats a silent hang. */
+            pending_done(id);
             send_error(id, gBridgeMsg);
             return;
         }
@@ -497,6 +498,9 @@ static int handle_orca_line(char *line) {
             snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
             out_line(reply);
             if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+            /* This request never reached the CLI, so no reply will ever come back
+               for it: clear the watchdog entry here or it counts as stalled. */
+            pending_done(id);
         }
         note("session/delete answered by shim");
         return 1;
@@ -579,6 +583,8 @@ static int handle_orca_line(char *line) {
         out_line(reply);
         if (gLogIn) fprintf(gLogIn, "[shim] %s\n", forward);
         if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+        /* Answered by the shim, not the CLI: drop the watchdog entry. */
+        if (id[0]) pending_done(id);
         return 1;
     }
 

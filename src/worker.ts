@@ -19,8 +19,8 @@ const DEFAULT_SHIM_DIR = join(LOCALAPPDATA, 'doubao-acp', 'bin')
 const SHIM_NAME = 'doubao-acp-shim.exe'
 const SHIM_ASSET = join('assets', SHIM_NAME)
 /** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch the pinned release asset. */
-const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.5/doubao-acp-shim.exe'
-const SHIM_SHA256 = 'fd07e3799c8c19058dfb6ab8bb8af95e0e651cf1497347af8cbecfd4e0720dec'
+const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.6/doubao-acp-shim.exe'
+const SHIM_SHA256 = '44bbfc3fbdaf402e114d432b79a7e1837c6aad0e59aa4c439750eefd7d3c6af5'
 const EFFORT_NAME = 'doubao-acp-effort.txt'
 const EFFORT_VALUES = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 const EFFORT_LABELS: Record<string, string> = {
