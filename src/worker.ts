@@ -19,8 +19,8 @@ const DEFAULT_SHIM_DIR = join(LOCALAPPDATA, 'doubao-acp', 'bin')
 const SHIM_NAME = 'doubao-acp-shim.exe'
 const SHIM_ASSET = join('assets', SHIM_NAME)
 /** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch the pinned release asset. */
-const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.3/doubao-acp-shim.exe'
-const SHIM_SHA256 = 'd85dbe6e50a3e46028b9a092409aabc26082e5807d81b69198e37791cc971259'
+const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.4/doubao-acp-shim.exe'
+const SHIM_SHA256 = '1cd4685a074c51bc4379e63b597917f1d2632ee9c7dd441ac788f8533dd1ef80'
 const EFFORT_NAME = 'doubao-acp-effort.txt'
 const EFFORT_VALUES = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 const EFFORT_LABELS: Record<string, string> = {
@@ -55,6 +55,80 @@ function tail(path: string, lines: number): string[] {
   } catch {
     return []
   }
+}
+
+/** Read the end of a possibly huge log without pulling megabytes into memory. */
+function tailText(path: string, maxBytes = 128 * 1024): string {
+  try {
+    const text = readFileSync(path, 'utf8')
+    return text.length > maxBytes ? text.slice(-maxBytes) : text
+  } catch {
+    return ''
+  }
+}
+
+type Health = DoubaoStatus['health']
+
+/**
+ * Turn the bridge's own log into a verdict, so a stall shows up in Orca as a
+ * warning/error card instead of a chat that silently sits on "正在发送…".
+ */
+function bridgeHealth(logPath: string): Health {
+  const empty: Health = { state: 'ok', summary: '近 24 小时没有卡顿记录', stalls: 0, timeouts: 0, restarts: 0, last: '' }
+  const text = tailText(logPath)
+  if (!text.trim()) return empty
+  const cutoff = Date.now() - 24 * 3600 * 1000
+  let stalls = 0
+  let timeouts = 0
+  let restarts = 0
+  let down = false
+  let last = ''
+  let lastAt = 0
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.includes('WATCHDOG')) continue
+    // "2026-12-02 13:46:33.908  ..."
+    const stamp = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{3})/.exec(line)
+    if (!stamp) continue
+    const at = new Date(
+      Number(stamp[1]), Number(stamp[2]) - 1, Number(stamp[3]),
+      Number(stamp[4]), Number(stamp[5]), Number(stamp[6]), Number(stamp[7])
+    ).getTime()
+    if (!Number.isFinite(at) || at < cutoff) continue
+    const event = line.slice(24).trim()
+    if (event.includes('no output for')) stalls++
+    else if (event.includes('aborted stalled request')) timeouts++
+    else if (event.includes('child exited') || event.includes('child restarted')) restarts++
+    else if (event.includes('bridge down (cli keeps dying')) down = true
+    else if (event.includes('bridge recovered')) down = false
+    else continue
+    if (at >= lastAt) {
+      lastAt = at
+      last = event
+    }
+  }
+  const recent = lastAt > 0 && lastAt > Date.now() - 30 * 60 * 1000
+  if (down) {
+    return {
+      state: 'error',
+      summary: '豆包 CLI 反复启动失败，桥接已暂停自动重启；新消息会直接报错而不是一直等待。',
+      stalls, timeouts, restarts, last
+    }
+  }
+  if (timeouts > 0 && recent) {
+    return {
+      state: 'error',
+      summary: `近 30 分钟有 ${timeouts} 次回合因无响应被中止（最近 24 小时 ${timeouts} 次）。`,
+      stalls, timeouts, restarts, last
+    }
+  }
+  if (stalls > 0 || restarts > 0) {
+    return {
+      state: 'warn',
+      summary: `近 24 小时：卡顿告警 ${stalls} 次、超时中止 ${timeouts} 次、CLI 重启 ${restarts} 次。卡住时会先弹告警，超时自动中止本回合。`,
+      stalls, timeouts, restarts, last
+    }
+  }
+  return { ...empty, state: 'ok', summary: '近 24 小时没有卡顿记录（看门狗在正常监控）' }
 }
 
 /** Reasoning effort the panel wrote; the shim re-reads it before every prompt. */
@@ -204,7 +278,8 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
     shim: { path: shim, exists: shimExists, bytes, bundled: existsSync(join(dir, SHIM_ASSET)) },
     bridge: await readBridge(shim),
     effort: { current: effort.current, path: effortPath, note: effort.note },
-    shimLog: { path: shimLog, exists: existsSync(shimLog), tail: tail(shimLog, 6) }
+    shimLog: { path: shimLog, exists: existsSync(shimLog), tail: tail(shimLog, 6) },
+    health: bridgeHealth(shimLog)
   }
   statusCache = { at: Date.now(), status: built }
   return built
@@ -257,7 +332,22 @@ async function postUsage(path: string, body: unknown, cookie: string): Promise<a
   })
   if (!response.ok) throw new Error(`HTTP ${response.status} from ${path}`)
   const json = (await response.json()) as { code?: number; message?: string; msg?: string; data?: any }
-  if (json.code !== 0) throw new Error(`code ${json.code ?? '?'}: ${json.message || json.msg || '请求失败'}`)
+  if (json.code !== 0) {
+    const text = `${json.message || json.msg || ''}`
+    if (/login invalid|not login|未登录|登录.*(失效|过期)|code 8\b/i.test(`${text} ${json.code}`)) {
+      let written = '未知'
+      try {
+        written = statSync(USAGE_COOKIE).mtime.toLocaleString('zh-CN')
+      } catch {
+        written = '未知'
+      }
+      throw new Error(
+        `豆包网页登录态已失效（${text || `code ${json.code}`}）。Cookie 文件写于 ${written}。` +
+          '请先在豆包桌面端重新登录，再以管理员身份运行 tools/refresh-doubao-cookie.ps1 刷新 Cookie；面板会在 1 分钟内自动重试。'
+      )
+    }
+    throw new Error(`code ${json.code ?? '?'}: ${text || '请求失败'}`)
+  }
   return json.data
 }
 
@@ -389,7 +479,8 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     return usage
   } catch (error) {
     const usage = emptyUsage(error instanceof Error ? error.message : String(error))
-    usageCache = { at: Date.now(), usage }
+    // Failures are cached for a minute only, so a refreshed Cookie shows up soon.
+    usageCache = { at: Date.now() - 4 * 60 * 1000, usage }
     return usage
   }
 }

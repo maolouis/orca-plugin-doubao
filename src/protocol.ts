@@ -23,6 +23,15 @@ export type DoubaoStatus = {
     note: string
   }
   shimLog: { path: string; exists: boolean; tail: string[] }
+  /** 近 24 小时桥接看门狗统计：卡顿、超时中止、子进程重启 */
+  health: {
+    state: 'ok' | 'warn' | 'error'
+    summary: string
+    stalls: number
+    timeouts: number
+    restarts: number
+    last: string
+  }
 }
 
 export type DoubaoAction = { ok: boolean; steps: string[] }

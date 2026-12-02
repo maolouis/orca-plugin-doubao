@@ -434,6 +434,27 @@ export default function Panel() {
             </Stack>
           </Card>
 
+          <Card title="桥接健康">
+            <Stack gap="xs">
+              <Row justify="between">
+                <Text size="sm">看门狗状态</Text>
+                <Badge tone={s.health.state === 'error' ? 'danger' : s.health.state === 'warn' ? 'warning' : 'success'}>
+                  {s.health.state === 'error' ? '异常' : s.health.state === 'warn' ? '有告警' : '正常'}
+                </Badge>
+              </Row>
+              <Text size="sm">{s.health.summary}</Text>
+              <Row gap="sm" wrap>
+                <Text muted size="xs">卡顿告警 {s.health.stalls}</Text>
+                <Text muted size="xs">超时中止 {s.health.timeouts}</Text>
+                <Text muted size="xs">CLI 重启 {s.health.restarts}</Text>
+              </Row>
+              {s.health.last ? <Text muted size="xs">{s.health.last}</Text> : null}
+              <Text muted size="xs">
+                卡住时对话里会先出现“⚠️ 桥接告警”，超过设定时间自动中止本回合并报错，不会再无限停在“正在发送…”。
+              </Text>
+            </Stack>
+          </Card>
+
           <Card title="ACP 桥接">
             <Stack gap="xs">
               <Row justify="between">

@@ -158,3 +158,18 @@ Cookie 失效时，用管理员 PowerShell 运行 `tools\refresh-doubao-cookie.p
 ## License
 
 MIT
+
+## 卡死不再静默
+
+桥接（`doubao-acp-shim.exe`）内置看门狗：对话里 N 秒没有输出会先插一条“⚠️ 桥接告警”，到点直接给该回合一 个错误；CLI 进程中途退出会立刻把所有挂起请求判错、自动重启并在重启后自己补 `initialize`，所以下一条消息还能正常用。反复秒退时不再无限重启，而是返回原因（含 CLI 自己的 stderr 末行，例如 `auth_unavailable` → 先 `doubao login`）。
+
+面板里的「桥接健康」卡片汇总近 24 小时的卡顿告警、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=90s`、`abort=240s`、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
+
+## 0.3.4
+
+- 看门狗只提示不中止：`abort` 默认关闭，CLI 长时间无新输出只插一条提示；有工具在跑时阈值自动翻倍，不再把长命令误判成卡死。
+- CLI 进程中途退出立刻给出明确错误（不再静默），自动重启、重启后自己补 `initialize`，握手完成前不放行请求；连续秒退时退避并熔断，把 CLI 自己的 stderr 原因带回对话。
+- Kimi 槽位的 `auto` 正确下发为 CLI 的 `bypass_permissions`，并兜底代答 `session/request_permission`，不再每条命令都弹权限。
+- 启动 CLI 时固定 `--model`（默认 DeepSeek V4.1 Flash），避免全部会话落到豆包默认的 GLM 5.4；可用 `doubao-acp-model.txt` 覆盖。
+- 声明并代答 `session/delete`，Orca 的模型目录探测不再因 `cannot delete a session` 失败，模型下拉可列出全部模型。
+- 面板新增「桥接健康」卡片（卡顿告警 / 超时中止 / CLI 重启）；额度接口登录失效时给出可操作的提示，失败缓存缩短到 1 分钟。

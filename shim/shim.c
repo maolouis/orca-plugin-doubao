@@ -14,7 +14,23 @@
  *    forwards the equivalent set_mode to Doubao, swallowing its reply.
  *  - logs both directions to a "logs" folder beside the shim
  *  - resolves the Doubao CLI from %LOCALAPPDATA%\doubao_cli\app\current
+ *
+ *  Watchdog (this revision): the CLI occasionally stops answering mid-turn and
+ *  Orca would then sit on "sending" forever with no error. The shim now
+ *    * warns into the chat when a prompt has produced nothing for WARN ms,
+ *    * answers the pending request with a JSON-RPC error at ABORT ms, so Orca
+ *      paints a real failure instead of hanging, and
+ *    * when the child process dies it fails every pending request and respawns
+ *      the CLI, so the next turn works without restarting Orca.
+ *  Thresholds come from doubao-acp-watchdog.txt beside the shim, or from
+ *  DOUBAO_ACP_WARN_MS / DOUBAO_ACP_ABORT_MS / DOUBAO_ACP_REQUEST_MS.
  */
+
+#define LINE_CAP (512 * 1024)
+#define QUEUE_CAP 512
+#define PENDING_CAP 128
+#define RESTART_LIMIT 3
+#define FAST_DEATH_LIMIT 3
 
 static FILE *gLogIn, *gLogOut;
 static char gConfigOptions[8192] = "[]";
@@ -30,6 +46,51 @@ static wchar_t gLogDir[MAX_PATH] = L"";
 /* Effort value written by the panel (auto = leave it alone). Re-read before
    every prompt, so a change takes effect on the next turn. */
 static char gEffortFile[MAX_PATH] = "";
+
+static CRITICAL_SECTION gOutLock;   /* serialises writes to Orca's stdout */
+static CRITICAL_SECTION gStateLock; /* child handles, pending table, queue */
+static HANDLE gChildIn = NULL, gChildOut = NULL, gChildProc = NULL;
+static LONG gChildGen = 0;
+static volatile ULONGLONG gLastChildTick = 0;
+static volatile LONG gExit = 0;
+static int gRestarts = 0;
+static volatile LONG gFastDeaths = 0;
+static volatile LONG gBridgeDown = 0;
+static ULONGLONG gSpawnTick = 0;
+static const char *gBridgeMsg = "豆包 CLI 无法启动，桥接已暂停自动重启。";
+static char gBridgeMsgBuf[640];
+static ULONGLONG gBridgeRetryTick = 0;
+static volatile LONG gChildInitializing = 0;
+static volatile LONG gChildReady = 0;
+static volatile LONG gChildHandshaked = 0;
+/* Warn only by default: a long-running tool (a build, a test run) is silent on
+   stdout too, and the shim cannot tell that apart from a hang, so it must not
+   kill the turn on its own. abort=0 disables the kill; set abort=NNN to re-enable. */
+static DWORD gWarnMs = 180000, gAbortMs = 0, gReqMs = 30000;
+/* Tool calls in flight. While > 0 the CLI is legitimately quiet, so the warn
+   threshold is doubled instead of firing at the plain idle time. */
+static volatile LONG gToolBusy = 0;
+/* Model the CLI is started with. Doubao's own default is GLM 5.4, while the
+   Kimi slot is priced and labelled as DeepSeek, so pin it; override with
+   doubao-acp-model.txt next to the exe ("-" = leave Doubao's default). */
+static char gModel[80] = "person-deepseek-v4-1-flash-261017";
+
+typedef struct {
+    char id[64];
+    char method[80];
+    ULONGLONG start;
+    int warned;
+    int used;
+} Pending;
+static Pending gPending[PENDING_CAP];
+
+typedef struct QNode {
+    char *line;
+    struct QNode *next;
+} QNode;
+static QNode *gQHead = NULL, *gQTail = NULL;
+static int gQCount = 0;
+static HANDLE gQEvent = NULL;
 
 static void join_path_w(wchar_t *out, size_t cap, const wchar_t *dir, const wchar_t *name) {
     _snwprintf(out, cap, L"%s\\%s", dir, name);
@@ -179,10 +240,10 @@ static int pick_effort(const char *desired, char *out, size_t cap) {
     return 1;
 }
 
-/* 在 prompt 之前把思考强度设成面板选择的值；Auto 模型不支持的档位会退到最高可用档。 */
-static void submit(HANDLE child_in, const char *payload);
+static void enqueue_line(const char *payload);
 
-static void apply_effort(HANDLE child_in) {
+/* 在 prompt 之前把思考强度设成面板选择的值；Auto 模型不支持的档位会退到最高可用档。 */
+static void apply_effort(void) {
     char desired[32], target[32], current[32] = "";
     read_effort_file(desired, sizeof(desired));
     if (desired[0] == 0 || strcmp(desired, "auto") == 0) return;
@@ -198,9 +259,9 @@ static void apply_effort(HANDLE child_in) {
              "\"params\":{\"configId\":\"effort\",\"sessionId\":\"%s\",\"value\":\"%s\"}}",
              gSynthetic, gSessionId, target);
     InterlockedExchange(&gSyntheticConfigReply, 0);
-    submit(child_in, forward);
+    enqueue_line(forward);
     /* 等豆包把档位真正切过去再放 prompt，否则会被判 session busy */
-    for (int i = 0; i < 200; i++) {
+    for (int i = 0; i < 150; i++) {
         if (InterlockedCompareExchange(&gSyntheticConfigReply, 1, 1) == 1) break;
         Sleep(10);
     }
@@ -224,19 +285,222 @@ static void capture_config_options(const char *line) {
     gConfigOptions[i] = 0;
 }
 
-typedef struct {
-    HANDLE child_in;
-    HANDLE child_out;
-} Relay;
+/* ---------- writes to Orca ---------- */
 
-static void submit(HANDLE child_in, const char *payload) {
-    DWORD w;
-    WriteFile(child_in, payload, (DWORD)strlen(payload), &w, NULL);
-    WriteFile(child_in, "\n", 1, &w, NULL);
+static void json_escape(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 8 < cap; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (c == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
+        else if (c < 0x20) { o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c); }
+        else out[o++] = (char)c;
+    }
+    out[o] = 0;
+}
+
+static void out_line(const char *line) {
+    EnterCriticalSection(&gOutLock);
+    DWORD w = 0;
+    BOOL ok = WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, (DWORD)strlen(line), &w, NULL);
+    if (ok) ok = WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "\n", 1, &w, NULL);
+    LeaveCriticalSection(&gOutLock);
+    if (!ok) {
+        /* Orca closed the pipe: nothing left to serve. */
+        if (InterlockedExchange(&gExit, 1) == 0) note("WATCHDOG orca pipe closed, exiting");
+    }
+}
+
+static void send_error(const char *id, const char *message) {
+    char esc[1024], line[1600];
+    json_escape(message, esc, sizeof(esc));
+    snprintf(line, sizeof(line),
+             "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"%s\"}}",
+             id, esc);
+    out_line(line);
+    if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", line); fflush(gLogOut); }
+}
+
+static void send_notice(const char *text) {
+    if (gSessionId[0] == 0) return;
+    char esc[1024], line[1600];
+    json_escape(text, esc, sizeof(esc));
+    snprintf(line, sizeof(line),
+             "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\","
+             "\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"%s\"}}}}",
+             gSessionId, esc);
+    out_line(line);
+}
+
+/* ---------- pending requests ---------- */
+
+static void pending_add(const char *id, const char *method) {
+    EnterCriticalSection(&gStateLock);
+    int slot = -1;
+    for (int i = 0; i < PENDING_CAP; i++) {
+        if (!gPending[i].used) { slot = i; break; }
+    }
+    if (slot < 0) slot = 0; /* full: recycle oldest slot */
+    gPending[slot].used = 1;
+    gPending[slot].warned = 0;
+    gPending[slot].start = GetTickCount64();
+    snprintf(gPending[slot].id, sizeof(gPending[slot].id), "%s", id);
+    snprintf(gPending[slot].method, sizeof(gPending[slot].method), "%s", method ? method : "");
+    LeaveCriticalSection(&gStateLock);
+}
+
+static void pending_done(const char *id) {
+    if (!id || !id[0]) return;
+    EnterCriticalSection(&gStateLock);
+    for (int i = 0; i < PENDING_CAP; i++) {
+        if (gPending[i].used && strcmp(gPending[i].id, id) == 0) { gPending[i].used = 0; break; }
+    }
+    LeaveCriticalSection(&gStateLock);
+}
+
+/* Last meaningful line the CLI wrote to its own stderr, so the error we hand
+   back to Orca can say *why* it died (auth_unavailable, etc.) instead of only that it did. */
+static void cli_err_tail(char *out, size_t cap) {
+    out[0] = 0;
+    if (gLogDir[0] == 0) return;
+    wchar_t path[MAX_PATH];
+    join_path_w(path, MAX_PATH, gLogDir, L"doubao-acp.err.log");
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return;
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long long size = _ftelli64(f);
+    long long from = size > 1200 ? size - 1200 : 0;
+    _fseeki64(f, from, SEEK_SET);
+    char buf[1300];
+    size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[got] = 0;
+    /* take the last non-empty line and flatten it */
+    char *best = NULL;
+    for (char *s = buf; s && *s; ) {
+        char *nl = strchr(s, '\n');
+        if (nl) *nl = 0;
+        char *p = s;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (*p) best = p;
+        if (!nl) break;
+        s = nl + 1;
+    }
+    if (!best) return;
+    size_t i = 0;
+    for (char *p = best; *p && i < cap - 1 && i < 180; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '\r' || ch == '\n') continue;
+        /* keep it valid UTF-8-ish: drop stray control bytes */
+        if (ch < 0x20) { out[i++] = ' '; continue; }
+        out[i++] = (char)ch;
+    }
+    out[i] = 0;
+}
+
+static void fail_all_pending(const char *message) {
+    InterlockedExchange(&gToolBusy, 0);
+    char ids[PENDING_CAP][64];
+    int n = 0;
+    EnterCriticalSection(&gStateLock);
+    for (int i = 0; i < PENDING_CAP; i++) {
+        if (gPending[i].used) {
+            snprintf(ids[n], sizeof(ids[n]), "%s", gPending[i].id);
+            n++;
+            gPending[i].used = 0;
+        }
+    }
+    LeaveCriticalSection(&gStateLock);
+    for (int i = 0; i < n; i++) send_error(ids[i], message);
+    if (n > 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "WATCHDOG failed %d pending request(s)", n);
+        note(msg);
+    }
+}
+
+/* Pull the "id" of an outgoing request. Handles numbers and strings. */
+static int request_id(const char *line, char *out, size_t cap) {
+    const char *p = strstr(line, "\"id\":");
+    if (!p) return 0;
+    p += 5;
+    while (*p == ' ') p++;
+    int quoted = (*p == '"');
+    if (quoted) p++;
+    size_t i = 0;
+    while (p[i] && ((quoted && p[i] != '"') || (!quoted && p[i] != ',' && p[i] != '}')) && i < cap - 1) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = 0;
+    return i > 0;
+}
+
+/* ---------- writes to the child ---------- */
+
+static void queue_push(const char *payload) {
+    char *copy = (char *)malloc(strlen(payload) + 2);
+    if (!copy) return;
+    sprintf(copy, "%s\n", payload);
+    QNode *node = (QNode *)calloc(1, sizeof(QNode));
+    if (!node) { free(copy); return; }
+    node->line = copy;
+    EnterCriticalSection(&gStateLock);
+    if (gQCount >= QUEUE_CAP) {
+        /* Nothing is draining: the CLI is wedged. Drop the oldest and say so. */
+        QNode *old = gQHead;
+        if (old) {
+            gQHead = old->next;
+            if (!gQHead) gQTail = NULL;
+            free(old->line);
+            free(old);
+            gQCount--;
+        }
+        note("WATCHDOG queue overflow, dropped oldest request");
+    }
+    if (gQTail) gQTail->next = node; else gQHead = node;
+    gQTail = node;
+    gQCount++;
+    LeaveCriticalSection(&gStateLock);
+    if (gQEvent) SetEvent(gQEvent);
+}
+
+static void enqueue_line(const char *payload) {
+    if (InterlockedCompareExchange(&gBridgeDown, 1, 1) == 1) {
+        char id[64];
+        if (request_id(payload, id, sizeof(id))) {
+            /* The child cannot be brought up (it exits right after start), so answer
+               instead of queueing into a void: an explicit error beats a silent hang. */
+            send_error(id, gBridgeMsg);
+            return;
+        }
+    }
+    queue_push(payload);
 }
 
 /* returns 1 when the incoming line was fully handled here */
-static int handle_orca_line(HANDLE child_in, char *line) {
+static int handle_orca_line(char *line) {
+    if (strstr(line, "\"method\":\"session/delete\"")) {
+        /* Doubao has no session/delete (Method not found), but Orca's model
+           catalog probe refuses to list models for an agent that cannot delete
+           its listing session ("lists its models only in chats"). We advertise
+           delete in initialize and answer it here: the CLI keeps no server-side
+           state for a session that never ran a prompt, so dropping our id is
+           the whole job. */
+        char id[64] = "", sid[128] = "";
+        request_id(line, id, sizeof(id));
+        json_string(line, "sessionId", sid, sizeof(sid));
+        if (sid[0] && strcmp(sid, gSessionId) == 0) gSessionId[0] = 0;
+        if (id[0]) {
+            char reply[128];
+            snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
+            out_line(reply);
+            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+        }
+        note("session/delete answered by shim");
+        return 1;
+    }
     if (strstr(line, "session/set_config_option")) {
         char config[64] = "", value[32] = "";
         json_string(line, "configId", config, sizeof(config));
@@ -256,19 +520,21 @@ static int handle_orca_line(HANDLE child_in, char *line) {
         json_string(line, "id", id, sizeof(id));
         json_string(line, "value", value, sizeof(value));
 
-        /* Whatever we advertise to Orca as "auto" must really be Doubao's
-           bypass_permissions. Advertising auto while leaving Doubao in
-           default makes every tool call pop a permission prompt. */
-        const char *mode = "bypass_permissions";
-        if (strcmp(value, "plan") == 0) {
+        const char *mode = "default";
+        if (strcmp(value, "full-access") == 0) {
+            mode = "bypass_permissions";
+            snprintf(gMode, sizeof(gMode), "auto");
+        } else if (strcmp(value, "plan") == 0) {
             mode = "plan";
             snprintf(gMode, sizeof(gMode), "plan");
         } else if (strcmp(value, "default") == 0 || strcmp(value, "ask") == 0) {
             mode = "default";
             snprintf(gMode, sizeof(gMode), "default");
         } else {
-            /* Orca's Kimi adapter sends "auto" for full-access (older builds
-               sent "full-access"); both mean auto-approve. */
+            /* Orca's Kimi adapter maps full-access to the ACP value "auto". Doubao
+               has no "auto": it must run as bypass_permissions, otherwise the CLI
+               asks session/request_permission for every single command. */
+            mode = "bypass_permissions";
             snprintf(gMode, sizeof(gMode), "auto");
         }
         /* Orca normally launches Kimi chats in full-access and its Kimi adapter
@@ -280,18 +546,13 @@ static int handle_orca_line(HANDLE child_in, char *line) {
                  "{\"jsonrpc\":\"2.0\",\"id\":99%05d,\"method\":\"session/set_mode\","
                  "\"params\":{\"sessionId\":\"%s\",\"modeId\":\"%s\"}}",
                  gSynthetic, sid, mode);
-        /* Wait for Doubao to acknowledge the switch before answering Orca, so the
-           first prompt cannot overtake the mode change inside Doubao. */
         InterlockedExchange(&gSyntheticConfigReply, 0);
-        submit(child_in, forward);
+        enqueue_line(forward);
+        /* Answer Orca only after Doubao really switched the mode; replying first
+           makes the very next prompt land as "session busy". */
         for (int i = 0; i < 200; i++) {
             if (InterlockedCompareExchange(&gSyntheticConfigReply, 1, 1) == 1) break;
             Sleep(10);
-        }
-        {
-            char msg[96];
-            snprintf(msg, sizeof(msg), "mode \"%s\" -> doubao %s", value, mode);
-            note(msg);
         }
 
         char replyConfig[9000];
@@ -315,10 +576,9 @@ static int handle_orca_line(HANDLE child_in, char *line) {
         snprintf(reply, sizeof(reply),
                  "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
                  id[0] ? id : "3", replyConfig);
-        DWORD w;
-        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), reply, (DWORD)strlen(reply), &w, NULL);
-        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "\n", 1, &w, NULL);
-        if (gLogIn) { fprintf(gLogIn, "[shim] %s\n", forward); fprintf(gLogIn, "[shim->orca] %s\n", reply); fflush(gLogIn); }
+        out_line(reply);
+        if (gLogIn) fprintf(gLogIn, "[shim] %s\n", forward);
+        if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
         return 1;
     }
 
@@ -326,35 +586,250 @@ static int handle_orca_line(HANDLE child_in, char *line) {
         char sid[128] = "";
         json_string(line, "sessionId", sid, sizeof(sid));
         if (sid[0]) snprintf(gSessionId, sizeof(gSessionId), "%s", sid);
-        apply_effort(child_in);
+        apply_effort();
     }
     return 0;
 }
 
+/* ---------- child process ---------- */
+
+static int spawn_child(int handshake) {
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0)) { note("WATCHDOG pipe in failed"); return 0; }
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) { note("WATCHDOG pipe out failed"); return 0; }
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE errlog = INVALID_HANDLE_VALUE;
+    if (gLogDir[0] != 0) {
+        wchar_t errPath[MAX_PATH];
+        join_path_w(errPath, MAX_PATH, gLogDir, L"doubao-acp.err.log");
+        errlog = CreateFileW(errPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+
+    wchar_t localAppData[MAX_PATH];
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) == 0) {
+        note("WATCHDOG LOCALAPPDATA is not set");
+        return 0;
+    }
+    wchar_t cmd[MAX_PATH * 2];
+    if (gModel[0] && strcmp(gModel, "-") != 0) {
+        wchar_t model[80];
+        MultiByteToWideChar(CP_UTF8, 0, gModel, -1, model, 80);
+        _snwprintf(cmd, MAX_PATH * 2,
+                   L"\"%s\\doubao_cli\\app\\current\\doubao.exe\" acp serve --model \"%s\"",
+                   localAppData, model);
+    } else {
+        _snwprintf(cmd, MAX_PATH * 2,
+                   L"\"%s\\doubao_cli\\app\\current\\doubao.exe\" acp serve", localAppData);
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = (errlog != INVALID_HANDLE_VALUE) ? errlog : GetStdHandle(STD_ERROR_HANDLE);
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        note("WATCHDOG CreateProcess failed");
+        return 0;
+    }
+    CloseHandle(in_r);
+    CloseHandle(out_w);
+    if (errlog != INVALID_HANDLE_VALUE) CloseHandle(errlog);
+    CloseHandle(pi.hThread);
+
+    EnterCriticalSection(&gStateLock);
+    /* Old handles stay open on purpose: a restarted child keeps its predecessor's
+       handles valid, so a racing write fails cleanly instead of hitting a reused handle. */
+    gChildIn = in_w;
+    gChildOut = out_r;
+    gChildProc = pi.hProcess;
+    gChildReady = 0;
+    InterlockedExchange(&gChildHandshaked, handshake ? 0 : 1);
+    InterlockedIncrement(&gChildGen);
+    LeaveCriticalSection(&gStateLock);
+
+    if (handshake) {
+        /* A restarted child has no session and no handshake. Initialize it here,
+           before anything else can be written, so Orca's next session/new works.
+           The reply is swallowed (id 9980001). */
+        gSessionId[0] = 0;
+        InterlockedExchange(&gChildInitializing, 1);
+        static const char *init =
+            "{\"jsonrpc\":\"2.0\",\"id\":9980001,\"method\":\"initialize\",\"params\":"
+            "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,"
+            "\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"doubao-acp-shim\","
+            "\"version\":\"1\"}}}\n";
+        DWORD w = 0;
+        if (!WriteFile(in_w, init, (DWORD)strlen(init), &w, NULL)) note("WATCHDOG initialize write failed");
+    }
+    InterlockedExchange(&gChildReady, 1);
+    /* gChildHandshaked stays 0 for a restarted child until its initialize reply
+       lands; the writer waits on that, not on the handle being published. */
+
+    gLastChildTick = GetTickCount64();
+    gSpawnTick = gLastChildTick;
+    InterlockedExchange(&gBridgeDown, 0);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "WATCHDOG child started pid=%lu", (unsigned long)pi.dwProcessId);
+    note(msg);
+    return 1;
+}
+
+static int restart_child(void) {
+    LONG n = InterlockedIncrement(&gFastDeaths);
+    DWORD backoff = 1000;
+    for (int i = 1; i < n && backoff < 16000; i++) backoff *= 2;
+    if (backoff > 16000) backoff = 16000;
+    char m[96];
+    snprintf(m, sizeof(m), "WATCHDOG restart backoff %lums (fast exits=%ld)", (unsigned long)backoff, (long)n);
+    note(m);
+    for (int attempt = 1; attempt <= RESTART_LIMIT; attempt++) {
+        Sleep(backoff);
+        if (InterlockedCompareExchange(&gExit, 1, 1) == 1) return 0;
+        if (spawn_child(1)) {
+            gRestarts++;
+            note("WATCHDOG child restarted");
+            return 1;
+        }
+        note("WATCHDOG child restart attempt failed");
+    }
+    note("WATCHDOG child restart gave up");
+    return 0;
+}
+
+/* ---------- threads ---------- */
+
+static DWORD WINAPI writer_thread(LPVOID arg) {
+    (void)arg;
+    QNode *held = NULL;
+    ULONGLONG heldSince = 0;
+    for (;;) {
+        if (InterlockedCompareExchange(&gExit, 1, 1) == 1) break;
+        if (!held) {
+            WaitForSingleObject(gQEvent, 300);
+            EnterCriticalSection(&gStateLock);
+            if (gQHead) {
+                held = gQHead;
+                gQHead = held->next;
+                if (!gQHead) gQTail = NULL;
+                gQCount--;
+            }
+            LeaveCriticalSection(&gStateLock);
+            if (!held) continue;
+            heldSince = GetTickCount64();
+        }
+
+        HANDLE h, proc;
+        EnterCriticalSection(&gStateLock); h = gChildIn; proc = gChildProc; LeaveCriticalSection(&gStateLock);
+        int alive = proc && WaitForSingleObject(proc, 0) != WAIT_OBJECT_0;
+        if (!h || !alive || InterlockedCompareExchange(&gChildReady, 1, 1) != 1 ||
+            InterlockedCompareExchange(&gChildHandshaked, 1, 1) != 1) {
+            /* The child is down or still handshaking after a restart. Hold this
+               request (do not rotate the queue: that would reorder requests)
+               and retry once the fresh child is ready for traffic. */
+            if (heldSince && GetTickCount64() - heldSince > 15000) {
+                char rid[64], msg[160];
+                if (request_id(held->line, rid, sizeof(rid))) {
+                    snprintf(msg, sizeof(msg),
+                             "豆包 CLI 重启后 15 秒内没有完成握手，本回合已中止；请重新打开该对话。");
+                    note("WATCHDOG give up waiting for restarted child handshake");
+                    send_error(rid, msg);
+                }
+                free(held->line);
+                free(held);
+                held = NULL;
+                heldSince = 0;
+                continue;
+            }
+            Sleep(100);
+            continue;
+        }
+
+        DWORD w = 0;
+        BOOL ok = WriteFile(h, held->line, (DWORD)strlen(held->line), &w, NULL);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (proc && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
+                /* Died mid-write: hold it and retry on the restarted child. */
+                Sleep(200);
+                continue;
+            }
+            char msg[128];
+            snprintf(msg, sizeof(msg), "WATCHDOG write to CLI failed (err=%lu), dropped", (unsigned long)err);
+            note(msg);
+        }
+        free(held->line);
+        free(held);
+        held = NULL;
+    }
+    if (held) { free(held->line); free(held); }
+    return 0;
+}
+
 static DWORD WINAPI upstream(LPVOID arg) {
-    Relay *r = (Relay *)arg;
-    char buf[8192], line[16384];
+    (void)arg;
+    char *buf = (char *)malloc(65536);
+    char *line = (char *)malloc(LINE_CAP);
+    if (!buf || !line) return 0;
     size_t len = 0;
-    DWORD n;
-    while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, sizeof(buf), &n, NULL) && n > 0) {
+    int overflow = 0;
+    DWORD n = 0;
+    while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, 65536, &n, NULL) && n > 0) {
         for (DWORD i = 0; i < n; i++) {
             char c = buf[i];
             if (c == '\n') {
                 line[len] = 0;
+                if (overflow) {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "WATCHDOG dropped oversized line (%lu bytes)", (unsigned long)len);
+                    note(msg);
+                    overflow = 0;
+                    len = 0;
+                    continue;
+                }
                 if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }
-                if (!handle_orca_line(r->child_in, line)) submit(r->child_in, line);
+                char id[64];
+                if (request_id(line, id, sizeof(id))) {
+                    char method[80] = "";
+                    json_string(line, "method", method, sizeof(method));
+                    pending_add(id, method);
+                }
+                if (!handle_orca_line(line)) queue_push(line);
                 len = 0;
-            } else if (len < sizeof(line) - 1) {
+            } else if (len < LINE_CAP - 1) {
                 line[len++] = c;
+            } else {
+                overflow = 1;
             }
         }
     }
-    if (len > 0) {
+    if (len > 0 && !overflow) {
         line[len] = 0;
         if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }
-        if (!handle_orca_line(r->child_in, line)) submit(r->child_in, line);
+        char id[64];
+        if (request_id(line, id, sizeof(id))) {
+            char method[80] = "";
+            json_string(line, "method", method, sizeof(method));
+            pending_add(id, method);
+        }
+        if (!handle_orca_line(line)) queue_push(line);
     }
-    CloseHandle(r->child_in);
+    note("WATCHDOG orca stdin closed");
+    fail_all_pending("Orca 已断开豆包桥接连接，本回合已中止；请重新发送。");
+    InterlockedExchange(&gExit, 1);
+    free(buf);
+    free(line);
     return 0;
 }
 
@@ -451,61 +926,341 @@ static void rewrite_mode(char *line) {
     ensure_mode_entry(line);
 }
 
-static DWORD WINAPI downstream(LPVOID arg) {
-    Relay *r = (Relay *)arg;
-    char buf[8192], line[16384];
+/* optionId of the permission option with the given kind (or the first option
+   when kind is NULL). Returns NULL when there is no such option. */
+static const char *permission_option(const char *line, const char *kind, char *out, size_t cap) {
+    const char *from = line;
+    if (kind) {
+        char needle[64];
+        snprintf(needle, sizeof(needle), "\"kind\":\"%s\"", kind);
+        const char *k = strstr(line, needle);
+        if (!k) return NULL;
+        /* walk back to the optionId that belongs to this option object */
+        const char *oid = NULL;
+        for (const char *p = k; p >= line; p--) {
+            if (p[0] == '{' && p[1] == '"') { oid = strstr(p, "\"optionId\":\""); break; }
+        }
+        if (!oid || oid > k) return NULL;
+        from = oid;
+    }
+    const char *oid = strstr(from, "\"optionId\":\"");
+    if (!oid) return NULL;
+    const char *s = oid + 12;
+    size_t i = 0;
+    while (s[i] && s[i] != '"' && i < cap - 1) { out[i] = s[i]; i++; }
+    out[i] = 0;
+    return i ? out : NULL;
+}
+
+static void handle_child_line(char *line) {
+    gLastChildTick = GetTickCount64();
+    char id[64];
+    if (request_id(line, id, sizeof(id))) pending_done(id);
+    /* Track tools in flight so a long command is not mistaken for a hang. */
+    if (strstr(line, "\"sessionUpdate\":\"tool_call\"")) {
+        InterlockedIncrement(&gToolBusy);
+    } else if (strstr(line, "\"sessionUpdate\":\"tool_call_update\"") &&
+               (strstr(line, "\"status\":\"completed\"") || strstr(line, "\"status\":\"failed\"") ||
+                strstr(line, "\"status\":\"cancelled\""))) {
+        if (InterlockedDecrement(&gToolBusy) < 0) InterlockedExchange(&gToolBusy, 0);
+    }
+    if (strstr(line, "\"stopReason\"")) InterlockedExchange(&gToolBusy, 0);
+    if (strstr(line, "\"protocolVersion\":") && strstr(line, "\"agentCapabilities\"")) {
+        /* Advertise session/delete: see handle_orca_line. */
+        char *sc = strstr(line, "\"sessionCapabilities\":{");
+        if (sc && !strstr(sc, "\"delete\"")) {
+            static const char *ins = "\"delete\":true,";
+            size_t at = (size_t)(sc - line) + strlen("\"sessionCapabilities\":{");
+            size_t len = strlen(line), n = strlen(ins);
+            if (len + n < LINE_CAP - 1) {
+                memmove(line + at + n, line + at, len - at + 1);
+                memcpy(line + at, ins, n);
+            }
+        }
+    }
+
+    if (strstr(line, "\"id\":998")) {
+        if (InterlockedExchange(&gChildInitializing, 0) == 1) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "WATCHDOG restarted child initialized: %.120s", line);
+            note(msg);
+        }
+        /* Only now is the connection really initialized: the CLI answers
+           initialize from its own task, so a write ordered right after ours
+           can still be read first. Let requests through on the reply, not on
+           our write. */
+        InterlockedExchange(&gChildHandshaked, 1);
+        InterlockedExchange(&gChildReady, 1);
+        return;
+    }
+    if (strstr(line, "\"id\":99")) {
+        InterlockedExchange(&gSyntheticConfigReply, 1);
+        { char msg[256]; snprintf(msg, sizeof(msg), "doubao reply: %.200s", line); note(msg); }
+        /* Mode changes have no configOptions and must not publish a
+           stale update: doing so would erase the mode entry the
+           synthetic reply just returned. Effort changes do. */
+        if (strstr(line, "\"configOptions\":[")) {
+            capture_config_options(line);
+            if (gSessionId[0] != 0) {
+                char update[9000];
+                snprintf(update, sizeof(update),
+                         "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\","
+                         "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":%s}}}",
+                         gSessionId, gConfigOptions);
+                out_line(update);
+                if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", update); fflush(gLogOut); }
+            }
+        }
+        return;
+    }
+    if (strstr(line, "\"method\":\"session/request_permission\"")) {
+        /* Orca runs these chats in full-access, so a permission question from the
+           CLI has no user behind it who wants to be asked. In auto mode answer it
+           here (prefer allow_always, else allow_once) and never forward it; in
+           plan/default mode it still goes to Orca. */
+        if (strcmp(gMode, "auto") == 0) {
+            char rid[64] = "";
+            request_id(line, rid, sizeof(rid));
+            static char optBuf[64];
+            const char *opt = permission_option(line, "allow_always", optBuf, sizeof(optBuf));
+            if (!opt) opt = permission_option(line, "allow_once", optBuf, sizeof(optBuf));
+            if (!opt) opt = permission_option(line, NULL, optBuf, sizeof(optBuf));
+            if (rid[0] && opt) {
+                char reply[192];
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"%s\"}}}",
+                         rid, opt);
+                enqueue_line(reply);
+                if (gLogOut) { fprintf(gLogOut, "[shim auto-allowed] %s\n", reply); fflush(gLogOut); }
+                note("WATCHDOG auto-allowed permission request");
+                return;
+            }
+        }
+    }
+    if (strstr(line, "\"configOptions\":[")) {
+        capture_config_options(line);
+    }
+    if (gSessionId[0] == 0) json_string(line, "sessionId", gSessionId, sizeof(gSessionId));
+    ensure_auto_available(line);
+    rewrite_mode(line);
+    if (gLogOut) { fprintf(gLogOut, "%s\n", line); fflush(gLogOut); }
+    out_line(line);
+}
+
+static void pump_child(HANDLE h) {
+    char *buf = (char *)malloc(65536);
+    char *line = (char *)malloc(LINE_CAP);
+    if (!buf || !line) return;
     size_t len = 0;
-    DWORD n;
-    while (ReadFile(r->child_out, buf, sizeof(buf), &n, NULL) && n > 0) {
+    int overflow = 0;
+    DWORD n = 0;
+    while (ReadFile(h, buf, 65536, &n, NULL) && n > 0) {
+        gLastChildTick = GetTickCount64();
         for (DWORD i = 0; i < n; i++) {
             char c = buf[i];
             if (c == '\n') {
                 line[len] = 0;
-                if (strstr(line, "\"id\":99")) {
-                    InterlockedExchange(&gSyntheticConfigReply, 1);
-                    /* Keep a trace of what Doubao answered to our synthetic
-                       set_mode / set_config_option (e.g. an error payload). */
-                    { char msg[256]; snprintf(msg, sizeof(msg), "doubao reply: %.200s", line); note(msg); }
-                    /* Mode changes have no configOptions and must not publish a
-                       stale update: doing so would erase the mode entry the
-                       synthetic reply just returned. Effort changes do. */
-                    if (strstr(line, "\"configOptions\":[")) {
-                        capture_config_options(line);
-                        if (gSessionId[0] != 0) {
-                            char update[9000];
-                            snprintf(update, sizeof(update),
-                                     "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\","
-                                     "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":%s}}}",
-                                     gSessionId, gConfigOptions);
-                            DWORD w;
-                            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), update, (DWORD)strlen(update), &w, NULL);
-                            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "\n", 1, &w, NULL);
-                            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", update); fflush(gLogOut); }
-                        }
-                    }
+                if (overflow) {
+                    note("WATCHDOG dropped oversized CLI line");
+                    overflow = 0;
                     len = 0;
                     continue;
                 }
-                if (strstr(line, "\"configOptions\":[")) {
-                    capture_config_options(line);
-                }
-                if (gSessionId[0] == 0) json_string(line, "sessionId", gSessionId, sizeof(gSessionId));
-                ensure_auto_available(line);
-                rewrite_mode(line);
-                if (gLogOut) { fprintf(gLogOut, "%s\n", line); fflush(gLogOut); }
-                DWORD w;
-                WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, (DWORD)strlen(line), &w, NULL);
-                WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "\n", 1, &w, NULL);
+                handle_child_line(line);
                 len = 0;
-            } else if (len < sizeof(line) - 1) {
+            } else if (len < LINE_CAP - 1) {
                 line[len++] = c;
+            } else {
+                overflow = 1;
             }
+        }
+    }
+    free(buf);
+    free(line);
+}
+
+static DWORD WINAPI downstream(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        if (InterlockedCompareExchange(&gExit, 1, 1) == 1) break;
+        HANDLE h;
+        LONG gen;
+        EnterCriticalSection(&gStateLock); h = gChildOut; gen = gChildGen; LeaveCriticalSection(&gStateLock);
+        if (!h) { Sleep(200); continue; }
+        pump_child(h);
+        Sleep(300);
+        LONG nowGen;
+        EnterCriticalSection(&gStateLock); nowGen = gChildGen; LeaveCriticalSection(&gStateLock);
+        if (nowGen == gen) {
+            /* The watchdog is about to restart it; don't spin on a dead pipe. */
+            Sleep(500);
         }
     }
     return 0;
 }
 
+static DWORD WINAPI watchdog(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        Sleep(500);
+        if (InterlockedCompareExchange(&gExit, 1, 1) == 1) return 0;
+
+        HANDLE proc;
+        EnterCriticalSection(&gStateLock); proc = gChildProc; LeaveCriticalSection(&gStateLock);
+        if (proc && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            GetExitCodeProcess(proc, &code);
+            ULONGLONG now0 = GetTickCount64();
+            ULONGLONG life = now0 > gSpawnTick ? now0 - gSpawnTick : 0;
+            char m[160];
+            snprintf(m, sizeof(m), "WATCHDOG child exited code=%lu after %llums", (unsigned long)code,
+                     (unsigned long long)life);
+            note(m);
+            if (life > 20000) InterlockedExchange(&gFastDeaths, 0);
+
+            if (InterlockedCompareExchange(&gFastDeaths, 1, 1) >= FAST_DEATH_LIMIT) {
+                /* It dies within seconds every time: restarting in a loop would only
+                   spin the CLI and leave Orca waiting. Report it and stop trying. */
+                char why[256], msg[640];
+                cli_err_tail(why, sizeof(why));
+                if (why[0])
+                    snprintf(msg, sizeof(msg),
+                             "豆包 CLI 启动后立即退出（code=%lu）。原因：%s。请先运行 `doubao login` 检查登录，"
+                             "再重新打开该对话；桥接已暂停自动重启，60 秒后自动重试。",
+                             (unsigned long)code, why);
+                else
+                    snprintf(msg, sizeof(msg),
+                             "豆包 CLI 启动后立即退出（code=%lu），桥接已暂停自动重启，60 秒后自动重试。",
+                             (unsigned long)code);
+                snprintf(gBridgeMsgBuf, sizeof(gBridgeMsgBuf), "%s", msg);
+                gBridgeMsg = gBridgeMsgBuf;
+                note("WATCHDOG bridge down (cli keeps dying on start)");
+                fail_all_pending(msg);
+                InterlockedExchange(&gBridgeDown, 1);
+                gBridgeRetryTick = now0;
+                continue;
+            }
+
+            fail_all_pending("豆包 CLI 进程已退出（桥接正在自动重启），本回合已中止，请重新发送。");
+            if (!restart_child()) {
+                InterlockedExchange(&gExit, 1);
+                return 0;
+            }
+            continue;
+        }
+
+        if (InterlockedCompareExchange(&gBridgeDown, 1, 1) == 1) {
+            ULONGLONG now1 = GetTickCount64();
+            if (now1 - gBridgeRetryTick > 60000) {
+                gBridgeRetryTick = now1;
+                note("WATCHDOG bridge-down retry");
+                InterlockedExchange(&gFastDeaths, 0);
+                if (spawn_child(1)) {
+                    note("WATCHDOG bridge recovered");
+                }
+            }
+            continue;
+        }
+
+        ULONGLONG now = GetTickCount64();
+        char warnIds[PENDING_CAP][64];
+        char abortIds[PENDING_CAP][64];
+        int warnN = 0, abortN = 0;
+        unsigned long warnSec = gWarnMs / 1000;
+        EnterCriticalSection(&gStateLock);
+        for (int i = 0; i < PENDING_CAP; i++) {
+            if (!gPending[i].used) continue;
+            ULONGLONG since = gPending[i].start > gLastChildTick ? gPending[i].start : gLastChildTick;
+            ULONGLONG idle = now > since ? now - since : 0;
+            int isPrompt = strcmp(gPending[i].method, "session/prompt") == 0;
+            /* A tool in flight explains the silence: give it twice the time. */
+            int toolBusy = isPrompt && InterlockedCompareExchange(&gToolBusy, 0, 0) > 0;
+            DWORD warnAt = isPrompt ? gWarnMs : gReqMs;
+            if (toolBusy) warnAt *= 2;
+            DWORD abortAt = isPrompt ? gAbortMs : (gReqMs * 2);
+            if (!gPending[i].warned && idle >= warnAt) {
+                snprintf(warnIds[warnN], sizeof(warnIds[warnN]), "%s", gPending[i].id);
+                warnN++;
+                gPending[i].warned = 1;
+                warnSec = warnAt / 1000;
+            }
+            if (abortAt && idle >= abortAt) {
+                snprintf(abortIds[abortN], sizeof(abortIds[abortN]), "%s", gPending[i].id);
+                abortN++;
+                gPending[i].used = 0;
+            }
+        }
+        LeaveCriticalSection(&gStateLock);
+
+        for (int i = 0; i < warnN; i++) {
+            char msg[256];
+            if (gAbortMs)
+                snprintf(msg, sizeof(msg),
+                         "⚠️ 桥接提示：豆包 CLI 已 %lu 秒没有新输出（若正在跑长命令属正常）；到 %lu 秒会自动中止本回合。",
+                         (unsigned long)warnSec, (unsigned long)(gAbortMs / 1000));
+            else
+                snprintf(msg, sizeof(msg),
+                         "⚠️ 桥接提示：豆包 CLI 已 %lu 秒没有新输出。若它正在执行长命令这是正常的；若确认已卡死，请直接停止本回合或重新打开对话。",
+                         (unsigned long)warnSec);
+            send_notice(msg);
+            char log[128];
+            snprintf(log, sizeof(log), "WATCHDOG no output for %lus on id=%s", warnSec, warnIds[i]);
+            note(log);
+        }
+        for (int i = 0; i < abortN; i++) {
+            send_error(abortIds[i], "豆包 CLI 无响应（超时），本回合已中止；请重试，或重新打开该对话。");
+            char msg[128];
+            snprintf(msg, sizeof(msg), "WATCHDOG aborted stalled request id=%s", abortIds[i]);
+            note(msg);
+        }
+    }
+}
+
+static void load_watchdog_config(void) {
+    char dir[MAX_PATH] = "";
+    char exe[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof(exe));
+    if (n > 0) {
+        char *slash = strrchr(exe, '\\');
+        if (slash) { *slash = 0; snprintf(dir, sizeof(dir), "%s\\", exe); *slash = '\\'; }
+    }
+    char path[MAX_PATH];
+    if (dir[0]) {
+        snprintf(path, sizeof(path), "%sdoubao-acp-watchdog.txt", dir);
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            char line[128];
+            while (fgets(line, sizeof(line), f)) {
+                unsigned long v = 0;
+                if (sscanf(line, "warn=%lu", &v) == 1 && v >= 5000) gWarnMs = (DWORD)v;
+                else if (sscanf(line, "abort=%lu", &v) == 1 && (v == 0 || v >= 10000)) gAbortMs = (DWORD)v;
+                else if (sscanf(line, "request=%lu", &v) == 1 && v >= 5000) gReqMs = (DWORD)v;
+            }
+            fclose(f);
+        }
+        snprintf(path, sizeof(path), "%sdoubao-acp-model.txt", dir);
+        FILE *m = fopen(path, "rb");
+        if (m) {
+            char line[128];
+            if (fgets(line, sizeof(line), m)) {
+                size_t i = strlen(line);
+                while (i > 0 && (line[i - 1] == '\n' || line[i - 1] == '\r' || line[i - 1] == ' ')) line[--i] = 0;
+                if (i > 0 && i < sizeof(gModel)) snprintf(gModel, sizeof(gModel), "%s", line);
+            }
+            fclose(m);
+        }
+    }
+    char *env;
+    if ((env = getenv("DOUBAO_ACP_WARN_MS")) != NULL) { unsigned long v = strtoul(env, NULL, 10); if (v >= 5000) gWarnMs = (DWORD)v; }
+    if ((env = getenv("DOUBAO_ACP_ABORT_MS")) != NULL) { unsigned long v = strtoul(env, NULL, 10); if (v == 0 || v >= 10000) gAbortMs = (DWORD)v; }
+    if ((env = getenv("DOUBAO_ACP_REQUEST_MS")) != NULL) { unsigned long v = strtoul(env, NULL, 10); if (v >= 5000) gReqMs = (DWORD)v; }
+    if ((env = getenv("DOUBAO_ACP_MODEL")) != NULL && env[0] && strlen(env) < sizeof(gModel)) snprintf(gModel, sizeof(gModel), "%s", env);
+    if (gAbortMs && gAbortMs < gWarnMs) gAbortMs = gWarnMs * 2;
+}
+
 int main(int argc, char **argv) {
+    InitializeCriticalSection(&gOutLock);
+    InitializeCriticalSection(&gStateLock);
     init_log_dir();
     init_effort_file();
     note(GetCommandLineA());
@@ -526,66 +1281,40 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    SECURITY_ATTRIBUTES sa;
-    ZeroMemory(&sa, sizeof(sa));
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
-    HANDLE child_in_r = NULL, child_in_w = NULL, child_out_r = NULL, child_out_w = NULL;
-    if (!CreatePipe(&child_in_r, &child_in_w, &sa, 0)) { note("pipe in failed"); return 127; }
-    if (!CreatePipe(&child_out_r, &child_out_w, &sa, 0)) { note("pipe out failed"); return 127; }
-    SetHandleInformation(child_in_w, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(child_out_r, HANDLE_FLAG_INHERIT, 0);
-
-    HANDLE errlog = INVALID_HANDLE_VALUE;
-    if (gLogDir[0] != 0) {
-        wchar_t errPath[MAX_PATH];
-        join_path_w(errPath, MAX_PATH, gLogDir, L"doubao-acp.err.log");
-        errlog = CreateFileW(errPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                             &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    load_watchdog_config();
+    {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "WATCHDOG armed warn=%lums abort=%lums request=%lums",
+                 (unsigned long)gWarnMs, (unsigned long)gAbortMs, (unsigned long)gReqMs);
+        note(msg);
     }
 
-    wchar_t localAppData[MAX_PATH];
-    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) == 0) {
-        note("LOCALAPPDATA is not set");
+    gQEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!spawn_child(0)) {
+        note("WATCHDOG first spawn failed");
         return 127;
     }
-    wchar_t cmd[MAX_PATH * 2];
-    _snwprintf(cmd, MAX_PATH * 2,
-               L"\"%s\\doubao_cli\\app\\current\\doubao.exe\" acp serve", localAppData);
-
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = child_in_r;
-    si.hStdOutput = child_out_w;
-    si.hStdError = (errlog != INVALID_HANDLE_VALUE) ? errlog : GetStdHandle(STD_ERROR_HANDLE);
-    ZeroMemory(&pi, sizeof(pi));
-
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        note("CreateProcess failed");
-        return 127;
-    }
-    CloseHandle(child_in_r);
-    CloseHandle(child_out_w);
-    CloseHandle(pi.hThread);
-
-    Relay r;
-    r.child_in = child_in_w;
-    r.child_out = child_out_r;
     note("relay started");
 
-    HANDLE threads[2];
-    threads[0] = CreateThread(NULL, 0, upstream, &r, 0, NULL);
-    threads[1] = CreateThread(NULL, 0, downstream, &r, 0, NULL);
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    if (threads[0]) WaitForSingleObject(threads[0], 3000);
-    if (threads[1]) WaitForSingleObject(threads[1], 3000);
+    HANDLE threads[3];
+    threads[0] = CreateThread(NULL, 0, upstream, NULL, 0, NULL);
+    threads[1] = CreateThread(NULL, 0, downstream, NULL, 0, NULL);
+    threads[2] = CreateThread(NULL, 0, writer_thread, NULL, 0, NULL);
+    HANDLE wd = CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
 
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    note("child exited");
-    CloseHandle(pi.hProcess);
-    return (int)code;
+    while (InterlockedCompareExchange(&gExit, 1, 1) == 0) Sleep(200);
+
+    /* Give a dying child a moment to flush, then leave. */
+    Sleep(200);
+    note("relay stopping");
+    /* Orca's stdin closed: it is done with us, so fail whatever is still pending
+       with a real message instead of letting the chat sit on "正在发送…". */
+    fail_all_pending("Orca 已断开豆包桥接连接，本回合已中止；请重新发送。");
+    for (int i = 0; i < 3; i++) if (threads[i]) WaitForSingleObject(threads[i], 1000);
+    if (wd) WaitForSingleObject(wd, 1000);
+
+    HANDLE proc;
+    EnterCriticalSection(&gStateLock); proc = gChildProc; LeaveCriticalSection(&gStateLock);
+    if (proc) TerminateProcess(proc, 0);
+    return 0;
 }

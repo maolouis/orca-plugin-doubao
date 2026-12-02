@@ -34,3 +34,35 @@ The binary is committed so users do not need a compiler; `shim.c` is committed s
 
 - Windows only: it uses `CreateProcess`, `CreatePipe` and `PeekNamedPipe`.
 - `argv[0]` is the shim itself; it resolves `doubao.exe` from `%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe`.
+
+## Watchdog: a stall becomes a warning, then an error
+
+The shim never lets a request hang silently. It watches the CLI's output and:
+
+- after `warn` ms with no output, injects a `session/update` message into the chat:
+  `⚠️ 桥接告警：豆包 CLI 已 N 秒没有输出，可能已卡死；到 M 秒会自动中止本回合。`
+- at `abort` ms, answers that request with a JSON-RPC error
+  (`豆包 CLI 无响应（超时），本回合已中止；请重试，或重新打开该对话。`);
+- if the CLI process dies, fails every pending request at once
+  (`豆包 CLI 进程已退出…`), restarts it, and re-runs `initialize` itself so the
+  next `session/new` still works;
+- if the CLI dies again within 20 s three times in a row, it stops restarting
+  (goodbye restart storm), answers new requests with the reason plus the CLI's
+  own last stderr line (e.g. `auth_unavailable` → run `doubao login`), and retries
+  one spawn a minute later;
+- events are written to `logs/shim.log` as `WATCHDOG ...` lines, which the panel
+  turns into the 桥接健康 card (卡顿告警 / 超时中止 / CLI 重启).
+
+Thresholds (ms, defaults `warn=90000`, `abort=240000`, `request=30000`) come from,
+in order: `doubao-acp-watchdog.txt` next to the exe (`warn=120000` style), then
+the env vars `DOUBAO_ACP_WARN_MS`, `DOUBAO_ACP_ABORT_MS`, `DOUBAO_ACP_REQUEST_MS`.
+Values below 5000 are ignored; if `abort < warn`, `abort` becomes `warn * 2`.
+
+### Warn-only by default, and a pinned model
+
+- `abort` now defaults to **0 (off)**: the shim only posts a hint into the chat and never kills a turn. Set `abort=240000` in `doubao-acp-watchdog.txt` (or `DOUBAO_ACP_ABORT_MS`) to turn the kill back on. `warn` defaults to 180 s, and doubles to 360 s while a tool call is still running, because a build or a long command is silent on stdout too.
+- The CLI is started with `--model person-deepseek-v4-1-flash-261017` (DeepSeek V4.1 Flash). Doubao's own default is GLM 5.4 (`doubao model list --json`, `is_default: true`), which every Kimi-slot session silently fell back to. Override with `doubao-acp-model.txt` next to the exe (one line: a model id, or `-` to keep Doubao's default) or `DOUBAO_ACP_MODEL`.
+
+### Model list in Orca ("聊天默认" / bot model picker)
+
+Orca only lists an ACP agent's models through a throwaway session it deletes afterwards; if `initialize` does not advertise `sessionCapabilities.delete`, it logs "kimi cannot delete a session, so it lists its models only in chats" and the picker falls back to the single configured model id. Doubao has no `session/delete`, so the shim advertises `delete: true` in the initialize reply and answers `session/delete` itself with `{}` (a listing session never ran a prompt, so there is nothing to clean up on the CLI side).
