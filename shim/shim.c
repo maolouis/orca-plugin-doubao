@@ -969,7 +969,10 @@ static void handle_child_line(char *line) {
         /* Advertise session/delete: see handle_orca_line. */
         char *sc = strstr(line, "\"sessionCapabilities\":{");
         if (sc && !strstr(sc, "\"delete\"")) {
-            static const char *ins = "\"delete\":true,";
+            /* ACP capability flags are empty objects in Orca's schema
+               (z.object({_meta?})), so a boolean here makes Orca reject the
+               whole initialize reply as "Invalid ACP response: initialize". */
+            static const char *ins = "\"delete\":{},";
             size_t at = (size_t)(sc - line) + strlen("\"sessionCapabilities\":{");
             size_t len = strlen(line), n = strlen(ins);
             if (len + n < LINE_CAP - 1) {

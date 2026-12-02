@@ -161,9 +161,13 @@ MIT
 
 ## 卡死不再静默
 
-桥接（`doubao-acp-shim.exe`）内置看门狗：对话里 N 秒没有输出会先插一条“⚠️ 桥接告警”，到点直接给该回合一 个错误；CLI 进程中途退出会立刻把所有挂起请求判错、自动重启并在重启后自己补 `initialize`，所以下一条消息还能正常用。反复秒退时不再无限重启，而是返回原因（含 CLI 自己的 stderr 末行，例如 `auth_unavailable` → 先 `doubao login`）。
+桥接（`doubao-acp-shim.exe`）内置看门狗：对话里长时间没有输出只会插一条“⚠️ 桥接提示”（默认不中止回合，有工具在跑时阈值翻倍）；CLI 进程中途退出会立刻把所有挂起请求判错、自动重启并在重启后自己补 `initialize`，所以下一条消息还能正常用。反复秒退时不再无限重启，而是返回原因（含 CLI 自己的 stderr 末行，例如 `auth_unavailable` → 先 `doubao login`）。
 
-面板里的「桥接健康」卡片汇总近 24 小时的卡顿告警、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=90s`、`abort=240s`、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
+面板里的「桥接健康」卡片汇总近 24 小时的卡顿提示、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=180s`、`abort=0`（关闭）、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
+
+## 0.3.5
+
+- 修 0.3.4 的启动失败：注入的 `sessionCapabilities.delete` 从布尔 `true` 改为空对象 `{}`。Orca 的 ACP schema 要求能力标记是对象，布尔值会让整个 `initialize` 回包被判为 `Invalid ACP response: initialize`，表现为「Kimi couldn't start」。
 
 ## 0.3.4
 
