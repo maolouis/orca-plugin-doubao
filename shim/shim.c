@@ -42,6 +42,12 @@ static char gConfigOptions[8192] = "[]";
 #define MODEL_ID_LEN 96
 static char gModelIds[MODEL_ID_CAP][MODEL_ID_LEN];
 static int gModelCount = 0;
+/* Model-setting requests we forwarded to the CLI. If the CLI still answers
+   "Unknown model" (an id it advertised but refuses for this account), the
+   reply is turned into a success so the turn is not lost. kind: 1 =
+   session/set_config_option(model), 2 = session/set_model. */
+#define MODEL_REQ_CAP 16
+static struct { char id[64]; int kind; } gModelReq[MODEL_REQ_CAP];
 /* Orca's launch permission mode. Doubao advertises ACP modes, while Orca compares
    its own full-access/auto/ask value against the child's currentModeId. Advertise
    the Orca value so a Kimi chat is not evicted as "outgrown" on its first message. */
@@ -335,6 +341,34 @@ static int model_known(const char *id) {
     return 0;
 }
 
+static void model_req_add(const char *id, int kind) {
+    if (!id || !id[0]) return;
+    EnterCriticalSection(&gStateLock);
+    for (int i = 0; i < MODEL_REQ_CAP; i++) {
+        if (!gModelReq[i].id[0]) {
+            snprintf(gModelReq[i].id, sizeof(gModelReq[i].id), "%s", id);
+            gModelReq[i].kind = kind;
+            break;
+        }
+    }
+    LeaveCriticalSection(&gStateLock);
+}
+
+static int model_req_take(const char *id) {
+    int kind = 0;
+    if (!id || !id[0]) return 0;
+    EnterCriticalSection(&gStateLock);
+    for (int i = 0; i < MODEL_REQ_CAP; i++) {
+        if (gModelReq[i].id[0] && strcmp(gModelReq[i].id, id) == 0) {
+            kind = gModelReq[i].kind;
+            gModelReq[i].id[0] = 0;
+            break;
+        }
+    }
+    LeaveCriticalSection(&gStateLock);
+    return kind;
+}
+
 /* ---------- writes to Orca ---------- */
 
 static void json_escape(const char *in, char *out, size_t cap) {
@@ -365,8 +399,11 @@ static void out_line(const char *line) {
 static void send_error(const char *id, const char *message) {
     char esc[1024], line[1600];
     json_escape(message, esc, sizeof(esc));
+    /* -32603 (internal error), never -32000: ACP reserves -32000 for
+       "authentication required", and Orca turns that into "Kimi isn't signed
+       in" with Sign in buttons even when the real cause is a timeout. */
     snprintf(line, sizeof(line),
-             "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"%s\"}}",
+             "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32603,\"message\":\"%s\"}}",
              id, esc);
     out_line(line);
     if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", line); fflush(gLogOut); }
@@ -549,6 +586,7 @@ static int handle_orca_line(char *line) {
             note(log);
             return 1;
         }
+        model_req_add(id, 1);
         return 0;
     }
     if (gModelCount > 0 && strstr(line, "\"method\":\"session/set_model\"")) {
@@ -566,6 +604,7 @@ static int handle_orca_line(char *line) {
             note(log);
             return 1;
         }
+        model_req_add(id, 2);
         return 0;
     }
     if (strstr(line, "\"method\":\"session/delete\"")) {
@@ -607,7 +646,10 @@ static int handle_orca_line(char *line) {
     if (strstr(line, "session/set_config_option") && strstr(line, "\"configId\":\"mode\"")) {
         char sid[128] = "", id[64] = "", value[64] = "";
         json_string(line, "sessionId", sid, sizeof(sid));
-        json_string(line, "id", id, sizeof(id));
+        /* Orca numbers its requests ("id":3); json_string only reads quoted
+           strings, so this reply used to leave the request pending and the
+           watchdog kept timing it after the turn ended. */
+        request_id(line, id, sizeof(id));
         json_string(line, "value", value, sizeof(value));
 
         const char *mode = "default";
@@ -771,6 +813,11 @@ static int spawn_child(int handshake) {
 
     gLastChildTick = GetTickCount64();
     gSpawnTick = gLastChildTick;
+    /* Requests that were in flight in the old child will never be answered;
+       keep their ids from colliding with this child's replies. */
+    EnterCriticalSection(&gStateLock);
+    memset(gModelReq, 0, sizeof(gModelReq));
+    LeaveCriticalSection(&gStateLock);
     InterlockedExchange(&gBridgeDown, 0);
     char msg[96];
     snprintf(msg, sizeof(msg), "WATCHDOG child started pid=%lu", (unsigned long)pi.dwProcessId);
@@ -1048,6 +1095,24 @@ static void handle_child_line(char *line) {
     gLastChildTick = GetTickCount64();
     char id[64];
     if (request_id(line, id, sizeof(id))) pending_done(id);
+    /* The CLI advertised the id but still refuses it for this account: keep the
+       current model instead of failing the whole turn. */
+    if (strstr(line, "\"error\"") && strstr(line, "Unknown model") && id[0]) {
+        int kind = model_req_take(id);
+        if (kind) {
+            char reply[9000];
+            if (kind == 1)
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
+                         id, gConfigOptions);
+            else
+                snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
+            out_line(reply);
+            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+            note("CLI rejected the model (Unknown model), kept the current one");
+            return;
+        }
+    }
     /* Track tools in flight so a long command is not mistaken for a hang. */
     if (strstr(line, "\"sessionUpdate\":\"tool_call\"")) {
         InterlockedIncrement(&gToolBusy);
