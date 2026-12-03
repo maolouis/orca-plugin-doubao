@@ -34,6 +34,14 @@
 
 static FILE *gLogIn, *gLogOut;
 static char gConfigOptions[8192] = "[]";
+/* Model ids the CLI itself advertised. A bot can carry a model id from another
+   agent (a Codex id picked in the model chip lands in a Kimi bot), and Doubao
+   answers that with "Invalid params: Unknown model", which Orca shows as
+   "Kimi didn't accept this message". Keep the CLI's list to catch it here. */
+#define MODEL_ID_CAP 64
+#define MODEL_ID_LEN 96
+static char gModelIds[MODEL_ID_CAP][MODEL_ID_LEN];
+static int gModelCount = 0;
 /* Orca's launch permission mode. Doubao advertises ACP modes, while Orca compares
    its own full-access/auto/ask value against the child's currentModeId. Advertise
    the Orca value so a Kimi chat is not evicted as "outgrown" on its first message. */
@@ -285,6 +293,48 @@ static void capture_config_options(const char *line) {
     gConfigOptions[i] = 0;
 }
 
+/* Remember the model ids the CLI advertises in session/new or session/load. */
+static void capture_models(const char *line) {
+    const char *p = strstr(line, "\"availableModels\":[");
+    if (!p) return;
+    p += strlen("\"availableModels\":");
+    int depth = 0, in_str = 0, esc = 0, n = 0;
+    for (const char *q = p; *q; q++) {
+        char c = *q;
+        if (in_str) {
+            if (esc) esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"') in_str = 0;
+            continue;
+        }
+        if (c == '"') {
+            if (strncmp(q, "\"modelId\":\"", 11) == 0) {
+                const char *v = q + 11;
+                size_t k = 0;
+                while (v[k] && v[k] != '"' && k < MODEL_ID_LEN - 1) k++;
+                if (k && n < MODEL_ID_CAP) {
+                    memcpy(gModelIds[n], v, k);
+                    gModelIds[n][k] = 0;
+                    n++;
+                }
+                q = v + k;
+                continue;
+            }
+            in_str = 1;
+            continue;
+        }
+        if (c == '[') depth++;
+        else if (c == ']') { if (--depth == 0) break; }
+    }
+    if (n) gModelCount = n;
+}
+
+static int model_known(const char *id) {
+    for (int i = 0; i < gModelCount; i++)
+        if (strcmp(gModelIds[i], id) == 0) return 1;
+    return 0;
+}
+
 /* ---------- writes to Orca ---------- */
 
 static void json_escape(const char *in, char *out, size_t cap) {
@@ -482,6 +532,42 @@ static void enqueue_line(const char *payload) {
 
 /* returns 1 when the incoming line was fully handled here */
 static int handle_orca_line(char *line) {
+    if (gModelCount > 0 && strstr(line, "session/set_config_option") &&
+        strstr(line, "\"configId\":\"model\"")) {
+        char id[64] = "", value[128] = "";
+        request_id(line, id, sizeof(id));
+        json_string(line, "value", value, sizeof(value));
+        if (value[0] && !model_known(value)) {
+            char reply[9000], log[220];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
+                     id[0] ? id : "1", gConfigOptions);
+            out_line(reply);
+            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+            if (id[0]) pending_done(id);
+            snprintf(log, sizeof(log), "model '%.80s' is not a Doubao model, kept the current one", value);
+            note(log);
+            return 1;
+        }
+        return 0;
+    }
+    if (gModelCount > 0 && strstr(line, "\"method\":\"session/set_model\"")) {
+        char id[64] = "", mid[128] = "";
+        request_id(line, id, sizeof(id));
+        json_string(line, "modelId", mid, sizeof(mid));
+        if (mid[0] && !model_known(mid)) {
+            char reply[128], log[220];
+            snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}",
+                     id[0] ? id : "1");
+            out_line(reply);
+            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+            if (id[0]) pending_done(id);
+            snprintf(log, sizeof(log), "model '%.80s' is not a Doubao model, kept the current one", mid);
+            note(log);
+            return 1;
+        }
+        return 0;
+    }
     if (strstr(line, "\"method\":\"session/delete\"")) {
         /* Doubao has no session/delete (Method not found), but Orca's model
            catalog probe refuses to list models for an agent that cannot delete
@@ -1049,6 +1135,7 @@ static void handle_child_line(char *line) {
     if (strstr(line, "\"configOptions\":[")) {
         capture_config_options(line);
     }
+    capture_models(line);
     if (gSessionId[0] == 0) json_string(line, "sessionId", gSessionId, sizeof(gSessionId));
     ensure_auto_available(line);
     rewrite_mode(line);

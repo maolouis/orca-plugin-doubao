@@ -165,6 +165,10 @@ MIT
 
 面板里的「桥接健康」卡片汇总近 24 小时的卡顿提示、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=180s`、`abort=0`（关闭）、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
 
+## 0.3.7
+
+- 修「Kimi didn't accept this message: Invalid params: Unknown model」：bot 里可能带着别的 agent 的模型 id（例如 Codex 的 `gpt-5.6-sol`），豆包 CLI 不认就整回合报错。桥接现在记住 CLI 自己声明的模型清单，遇到清单外的 id（`session/set_config_option` 的 `configId=model` 或 `session/set_model`）直接回成功并保留当前模型，日志记一行 `model '<id>' is not a Doubao model, kept the current one`；合法 id 仍照常下发。
+
 ## 0.3.6
 
 - 修看门狗的误报：桥接自己代答的请求（`session/delete`、`session/set_config_option` 的 mode 回包、桥接熔断时直接返回的错误）没有清掉挂起表，回合结束后看门狗仍在给这些 id 计时，30 秒后插提示、60 秒后再报一次超时。现在代答即清账，空闲时不再产出任何卡死告警。
