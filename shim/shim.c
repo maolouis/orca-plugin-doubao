@@ -610,27 +610,18 @@ static int handle_orca_line(char *line) {
         return 0;
     }
     if (strstr(line, "\"method\":\"session/delete\"")) {
-        /* Doubao has no session/delete (Method not found), but Orca's model
-           catalog probe refuses to list models for an agent that cannot delete
-           its listing session ("lists its models only in chats"). We advertise
-           delete in initialize and answer it here: the CLI keeps no server-side
-           state for a session that never ran a prompt, so dropping our id is
-           the whole job. */
+        /* Forward to the CLI. A patched CLI implements session/delete for real
+           (drops the cloud conversation + local acp:* keys). An unpatched CLI
+           answers -32601; handle_child_line then falls back to {} so Orca's
+           model-catalog probe still works. Either way we advertise delete in
+           initialize. */
         char id[64] = "", sid[128] = "";
         request_id(line, id, sizeof(id));
         json_string(line, "sessionId", sid, sizeof(sid));
         if (sid[0] && strcmp(sid, gSessionId) == 0) gSessionId[0] = 0;
-        if (id[0]) {
-            char reply[128];
-            snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
-            out_line(reply);
-            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
-            /* This request never reached the CLI, so no reply will ever come back
-               for it: clear the watchdog entry here or it counts as stalled. */
-            pending_done(id);
-        }
-        note("session/delete answered by shim");
-        return 1;
+        if (id[0]) model_req_add(id, 3);
+        note("session/delete forwarded to CLI");
+        return 0;
     }
     if (strstr(line, "session/set_config_option")) {
         char config[64] = "", value[32] = "";
@@ -925,16 +916,17 @@ static int spawn_child(int handshake) {
         note("WATCHDOG LOCALAPPDATA is not set");
         return 0;
     }
+    /* Test hook: point at a patched CLI copy without touching the install. */
+    wchar_t exePath[MAX_PATH];
+    if (GetEnvironmentVariableW(L"DOUBAO_ACP_CLI_EXE", exePath, MAX_PATH) == 0)
+        _snwprintf(exePath, MAX_PATH, L"%s\\doubao_cli\\app\\current\\doubao.exe", localAppData);
     wchar_t cmd[MAX_PATH * 2];
     if (gModel[0] && strcmp(gModel, "-") != 0) {
         wchar_t model[80];
         MultiByteToWideChar(CP_UTF8, 0, gModel, -1, model, 80);
-        _snwprintf(cmd, MAX_PATH * 2,
-                   L"\"%s\\doubao_cli\\app\\current\\doubao.exe\" acp serve --model \"%s\"",
-                   localAppData, model);
+        _snwprintf(cmd, MAX_PATH * 2, L"\"%s\" acp serve --model \"%s\"", exePath, model);
     } else {
-        _snwprintf(cmd, MAX_PATH * 2,
-                   L"\"%s\\doubao_cli\\app\\current\\doubao.exe\" acp serve", localAppData);
+        _snwprintf(cmd, MAX_PATH * 2, L"\"%s\" acp serve", exePath);
     }
 
     STARTUPINFOW si;
@@ -1272,10 +1264,22 @@ static void handle_child_line(char *line) {
     gLastChildTick = GetTickCount64();
     char id[64];
     if (request_id(line, id, sizeof(id))) pending_done(id);
+    /* Consume the tracked request kind once per reply (1/2 = model, 3 = delete). */
+    int reqKind = id[0] ? model_req_take(id) : 0;
+    /* Unpatched CLI has no session/delete: answer {} so Orca's probe works. */
+    if (reqKind == 3 && strstr(line, "\"error\"") && strstr(line, "-32601")) {
+        char reply[128];
+        snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
+        out_line(reply);
+        if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+        note("CLI has no session/delete; shim answered {}");
+        return;
+    }
     /* The CLI advertised the id but still refuses it for this account: keep the
        current model instead of failing the whole turn. */
-    if (strstr(line, "\"error\"") && strstr(line, "Unknown model") && id[0]) {
-        int kind = model_req_take(id);
+    if (strstr(line, "\"error\"") && strstr(line, "Unknown model") && id[0] &&
+        (reqKind == 1 || reqKind == 2)) {
+        int kind = reqKind;
         if (kind) {
             char reply[9000];
             if (kind == 1)
