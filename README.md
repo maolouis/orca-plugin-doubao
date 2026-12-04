@@ -165,6 +165,12 @@ MIT
 
 面板里的「桥接健康」卡片汇总近 24 小时的卡顿提示、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=180s`、`abort=0`（关闭）、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
 
+## 0.3.9
+
+- 根治「Orca 清除聊天，豆包侧不清理」：豆包 CLI 的 ACP 服务端原本没注册 `session/delete`（回 `-32601`），旧桥接只代答 `{}`、丢本地 id，云端会话与本地 `acp:*` 存储都留着。现在桥接启动时幂等地给 CLI 的 `entry-cli-router` 打补丁，注册真正的 `session/delete`（调 `deleteConversation` 真删云端会话＋对本地键写 null 墓碑），并声明 `delete:{}` 能力；补丁生效时重启共享服务加载新 JS。**CLI 自更新覆盖后下次启动自动重打**，不会静默回退。
+- `session/delete` 改为转发给 CLI；仅当未补丁 CLI 回 `-32601` 时才回退 `{}`（保住 Orca 模型目录探针）。
+- 已端到端验证：删除返回 `{}`、云端会话不可见、`session/load` 回 `-32002`、重复打补丁幂等拒绝。详见 `docs/session-delete-root-fix.md`。
+
 ## 0.3.8
 
 - 修「Kimi isn't signed in.」误报：桥接自己生成的错误原来统一用 JSON-RPC `-32000`，而 ACP 把 `-32000` 定义为「需要认证」，Orca 据此渲染成未登录文案和 Sign in 按钮（超时/中止后紧跟两处未登录提示即此）。现在改用 `-32603`（内部错误）。
