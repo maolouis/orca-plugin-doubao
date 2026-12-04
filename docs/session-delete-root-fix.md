@@ -35,7 +35,10 @@ Orca 清除聊天时发 ACP `session/delete`，豆包 CLI 的 entry-cli-router *
 - `session/load` 该 sid → `-32002 sessionNotFound`。
 测毕已用备份还原 `current/main.js`（SHA256 与备份一致）并重启服务，生产回到原状。
 
-## 部署注意（merge 阶段再定）
-- 真删需要 CLI JS 也被补丁；shim 单独上线只对未补丁 CLI 做 `{}` 回退（等同旧行为）。
-- CLI 自更新会覆盖 `app/current`，补丁需随之重打（可由 shim 启动时检测并按需重打，或随插件分发补丁脚本）。
+## 部署（已实现持久化）
+- shim 启动时 `patch_cli_js()` 幂等地给 `app/current/.../entry-cli-router/main.js` 打补丁
+  （handler 单一来源 `tools/delete-handler.txt`，C 头 `shim/delete_handler.h` 由其生成），
+  并在补丁生效时重启共享服务以加载新 JS。**CLI 自更新覆盖后，下次 shim 启动自动重打**，不会静默回退。
+- 未补丁 CLI 下 shim 对 `-32601` 回退 `{}`（等同旧行为，Orca 模型探针仍可用）。
 - `mutation-turn/message`、`profile-receipt` 等键无法枚举（dbStorage 无 keys），按 sid 隔离、留作无害垃圾。
+- 自动补丁＋真删已端到端验证：delete={}、云端 conv 不可见、load=-32002、幂等（重复执行拒绝）。

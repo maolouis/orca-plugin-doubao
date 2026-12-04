@@ -14,24 +14,14 @@
  * Usage: node patch-doubao-cli-session-delete.js <path-to-entry-cli-router/main.js>
  */
 const fs = require('fs');
+const path = require('path');
 const file = process.argv[2];
 if (!file) { console.error('usage: node patch-doubao-cli-session-delete.js <main.js>'); process.exit(2); }
 let t = fs.readFileSync(file, 'utf8');
 const orig = t;
 
-const HANDLER = '.onRequest("session/delete",async({params:e})=>{' +
-  'if("string"!=typeof e.sessionId||!e.sessionId)throw l.GI.invalidParams();w();' +
-  'let st=i.store(),sid=e.sessionId,rec=null;' +
-  'try{rec=await st.read(sid)}catch(err){if(!(err instanceof l.GI)||err.code!==l.GI.sessionNotFound().code)throw err}' +
-  'let ctx=Q.get(sid);if(ctx&&(ctx.cancel||ctx.configuring))throw(0,h.G9)();' +
-  'let chat=ctx?ctx.chat:(rec?await R(rec.cwd):null);' +
-  'if(rec&&rec.conversationId&&chat&&chat.deleteConversation)await chat.deleteConversation(rec.conversationId);' +
-  'if(ctx){try{ctx.mcp&&ctx.mcp.close&&ctx.mcp.close()}catch(_){}try{ctx.off&&ctx.off()}catch(_){}Q.delete(sid);' +
-  'try{ctx.chat&&ctx.chat.api&&ctx.chat.api.closeSession&&await ctx.chat.api.closeSession({sessionId:ctx.chat.id})}catch(_){}}' +
-  'let keys=["acp:session:"+sid,"acp:choices:"+sid,"acp:compact:"+sid,"acp:questions:"+sid,"acp:profile-command:"+sid];' +
-  'if(rec&&rec.conversationId)keys.push("acp:conversation:"+rec.conversationId,"acp:failed-conversation:"+rec.conversationId);' +
-  'for(let k of keys){try{await st.db.set({key:k,value:null,isGlobal:!1})}catch(_){}}' +
-  'try{st.unbound&&st.unbound.delete(sid)}catch(_){}return{}})';
+/* Single source of truth; shim/delete_handler.h is generated from this file. */
+const HANDLER = fs.readFileSync(path.join(__dirname, 'delete-handler.txt'), 'utf8').trim();
 
 const anchor = '.onRequest("session/prompt"';
 const at = t.indexOf(anchor);

@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <direct.h>
 #include <errno.h>
+#include "delete_handler.h"
 
 /* Orca <-> Doubao ACP shim
  *  - answers Orca's "--version" probe (Kimi chats need >= 2.5.0)
@@ -864,25 +865,89 @@ static int service_polluted(DWORD pid) {
     return polluted;
 }
 
+/* Idempotently patch the vendor CLI's entry-cli-router so session/delete is
+   real (cloud delete + local tombstones). Returns 1 only when this call changed
+   the file, meaning a running service must reload it. Survives CLI self-update:
+   each shim start re-checks and re-applies. Single source: tools/delete-handler.txt. */
+static int patch_cli_js(void) {
+    if (getenv("DOUBAO_ACP_SVC_DRYRUN")) return 0;
+    wchar_t localAppData[MAX_PATH];
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) == 0) return 0;
+    wchar_t path[MAX_PATH * 2];
+    _snwprintf(path, MAX_PATH * 2,
+        L"%s\\doubao_cli\\app\\current\\resources\\js_app\\entry-cli-router\\main.js", localAppData);
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > 8 * 1024 * 1024) { fclose(f); return 0; }
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) { fclose(f); return 0; }
+    size_t rd = fread(buf, 1, (size_t)n, f); fclose(f);
+    buf[rd] = 0;
+    if (strstr(buf, ".onRequest(\"session/delete\"")) { free(buf); return 0; }
+    const char *anchor = ".onRequest(\"session/prompt\"";
+    char *at = strstr(buf, anchor);
+    if (!at) { free(buf); note("JS patch: anchor not found, skipped"); return 0; }
+    size_t hlen = strlen(kDeleteHandler);
+    size_t pre = (size_t)(at - buf);
+    size_t newlen = rd + hlen;
+    char *out = (char *)malloc(newlen + 1);
+    if (!out) { free(buf); return 0; }
+    memcpy(out, buf, pre);
+    memcpy(out + pre, kDeleteHandler, hlen);
+    memcpy(out + pre + hlen, at, rd - pre);
+    out[newlen] = 0;
+    free(buf);
+    const char *capFrom = "sessionCapabilities:{list:{}}";
+    const char *capTo = "sessionCapabilities:{list:{},delete:{}}";
+    char *cp = strstr(out, capFrom);
+    if (cp) {
+        size_t flen = strlen(capFrom), tlen = strlen(capTo), cpre = (size_t)(cp - out);
+        size_t nlen = newlen - flen + tlen;
+        char *o2 = (char *)malloc(nlen + 1);
+        if (o2) {
+            memcpy(o2, out, cpre);
+            memcpy(o2 + cpre, capTo, tlen);
+            memcpy(o2 + cpre + tlen, cp + flen, newlen - cpre - flen);
+            o2[nlen] = 0;
+            free(out); out = o2; newlen = nlen;
+        }
+    }
+    wchar_t tmp[MAX_PATH * 2];
+    _snwprintf(tmp, MAX_PATH * 2, L"%s.patch-tmp", path);
+    FILE *w = _wfopen(tmp, L"wb");
+    int ok = 0;
+    if (w) { if (fwrite(out, 1, newlen, w) == newlen) ok = 1; fclose(w); }
+    free(out);
+    if (ok && MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        note("JS patch: session/delete installed into CLI");
+        return 1;
+    }
+    DeleteFileW(tmp);
+    note("JS patch: write failed");
+    return 0;
+}
+
 static void ensure_clean_service(void) {
     HANDLE mtx = CreateMutexW(NULL, FALSE, L"Local\\doubao-acp-svc-clean");
     if (!mtx) return;
     DWORD w = WaitForSingleObject(mtx, 15000);
     if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { CloseHandle(mtx); return; }
 
+    int jsChanged = patch_cli_js();
     DWORD pid = find_service_pid();
     if (pid) {
         int pol = service_polluted(pid);
         char msg[112];
-        snprintf(msg, sizeof(msg), "SERVICE check pid=%lu polluted=%d", (unsigned long)pid, pol);
+        snprintf(msg, sizeof(msg), "SERVICE check pid=%lu polluted=%d jsChanged=%d", (unsigned long)pid, pol, jsChanged);
         note(msg);
-        if (pol && getenv("DOUBAO_ACP_SVC_DRYRUN") == NULL) {
+        if ((pol || jsChanged) && getenv("DOUBAO_ACP_SVC_DRYRUN") == NULL) {
             HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
             if (h) {
                 TerminateProcess(h, 0);
                 WaitForSingleObject(h, 5000);
                 CloseHandle(h);
-                snprintf(msg, sizeof(msg), "SERVICE replaced polluted shared service pid=%lu", (unsigned long)pid);
+                snprintf(msg, sizeof(msg), "SERVICE replaced shared service pid=%lu (polluted=%d jsChanged=%d)", (unsigned long)pid, pol, jsChanged);
                 note(msg);
             }
         }
