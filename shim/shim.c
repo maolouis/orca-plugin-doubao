@@ -727,6 +727,59 @@ static int handle_orca_line(char *line) {
 
 /* ---------- child process ---------- */
 
+/* Caller-identity isolation (mirrors Orca's agent-session-caller-env.js).
+   Orca injects one chat's identity into every shim it launches. The first
+   doubao.exe acp child starts the shared `doubao.exe --type=service`, which
+   outlives every session; if the child inherits these variables the shared
+   service pins the FIRST launcher's identity forever, and later sessions'
+   command executions run as that chat/bot (wrong ORCA_AGENT_SESSION_ID,
+   terminal handle and tool tokens). Doubao's CLI has no per-command identity
+   re-injection, so the plugin-side fix is to strip the single-session names
+   before spawning: the shared service then carries no chat's identity at all.
+   Host-routing variables (ORCA_USER_DATA_PATH, ORCA_CLI_COMMAND, ...) are
+   host-level, not per-chat, and stay. */
+static const wchar_t *kStripEnv[] = {
+    L"ORCA_AGENT_SESSION_ID",
+    L"ORCA_TERMINAL_HANDLE",
+    L"ORCA_BOT_TOOLS_TOKEN",
+    L"ORCA_MCP_TOKEN",
+    L"ORCA_AGENT_SESSION_SPAWN_TOKEN",
+    L"ORCA_AGENT_SESSION_TOOL_TOKEN",
+};
+
+/* Copy of this process's environment with the names above removed.
+   Returns a double-null-terminated wide block; free() after CreateProcess.
+   NULL on failure (caller falls back to plain inheritance). */
+static wchar_t *build_child_env(void) {
+    wchar_t *env = GetEnvironmentStringsW();
+    if (!env) return NULL;
+    size_t cap = 0;
+    for (wchar_t *p = env; *p; p += wcslen(p) + 1) cap += wcslen(p) + 1;
+    wchar_t *out = (wchar_t *)malloc((cap + 2) * sizeof(wchar_t));
+    if (!out) { FreeEnvironmentStringsW(env); return NULL; }
+    size_t used = 0;
+    int stripped = 0;
+    for (wchar_t *p = env; *p; p += wcslen(p) + 1) {
+        int drop = 0;
+        for (size_t k = 0; k < sizeof(kStripEnv) / sizeof(kStripEnv[0]); k++) {
+            size_t n = wcslen(kStripEnv[k]);
+            if (_wcsnicmp(p, kStripEnv[k], n) == 0 && p[n] == L'=') { drop = 1; break; }
+        }
+        if (drop) { stripped++; continue; }
+        size_t len = wcslen(p) + 1;
+        memcpy(out + used, p, len * sizeof(wchar_t));
+        used += len;
+    }
+    out[used] = 0;
+    FreeEnvironmentStringsW(env);
+    if (stripped) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "WATCHDOG stripped %d caller-identity env vars", stripped);
+        note(msg);
+    }
+    return out;
+}
+
 static int spawn_child(int handshake) {
     SECURITY_ATTRIBUTES sa;
     ZeroMemory(&sa, sizeof(sa));
@@ -773,10 +826,14 @@ static int spawn_child(int handshake) {
     si.hStdError = (errlog != INVALID_HANDLE_VALUE) ? errlog : GetStdHandle(STD_ERROR_HANDLE);
     ZeroMemory(&pi, sizeof(pi));
 
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    wchar_t *childEnv = build_child_env();
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT,
+                        childEnv, NULL, &si, &pi)) {
         note("WATCHDOG CreateProcess failed");
+        if (childEnv) free(childEnv);
         return 0;
     }
+    if (childEnv) free(childEnv);
     CloseHandle(in_r);
     CloseHandle(out_w);
     if (errlog != INVALID_HANDLE_VALUE) CloseHandle(errlog);
