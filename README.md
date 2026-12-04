@@ -165,6 +165,14 @@ MIT
 
 面板里的「桥接健康」卡片汇总近 24 小时的卡顿提示、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=180s`、`abort=0`（关闭）、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
 
+## 0.3.8
+
+- 修「Kimi isn't signed in.」误报：桥接自己生成的错误原来统一用 JSON-RPC `-32000`，而 ACP 把 `-32000` 定义为「需要认证」，Orca 据此渲染成未登录文案和 Sign in 按钮（超时/中止后紧跟两处未登录提示即此）。现在改用 `-32603`（内部错误）。
+- 修回合结束后看门狗仍在计时：`session/set_config_option(mode)` 的合成回包用只认字符串的解析读 `id`，而 Orca 的 id 是数字（`"id":3`），挂起记录没清、30 秒后仍报 `aborted stalled request id=3`。改用 `request_id()` 后数字 id 也能正确清账。
+- 模型兜底再加固：桥接转发的模型设置请求若仍被 CLI 回 `Unknown model`（清单内但本账号不可用等），就地改写成成功并保留当前模型，不再丢整回合。
+- 修共享后台串会话身份（`ORCA_AGENT_SESSION_ID` / `ORCA_TERMINAL_HANDLE` / `ORCA_BOT_TOOLS_TOKEN` / `ORCA_MCP_TOKEN` 等）：工具执行跑在按用户单例、跨会话常驻的 `doubao.exe --type=service` 里，它会继承首个拉起者的环境，导致后续所有会话的命令都以第一个 chat/bot 的身份执行。桥接现在①拉起 CLI 前剥离这些单会话变量；②启动时检测已被污染的共享服务并替换它，让它从干净的子进程重新拉起（宿主级 `ORCA_USER_DATA_PATH` 等保留）。带 `DOUBAO_ACP_SVC_DRYRUN` 可只检测不替换。
+- 编译需要 `-lntdll`（已在两处 README 同步）。
+
 ## 0.3.7
 
 - 修「Kimi didn't accept this message: Invalid params: Unknown model」：bot 里可能带着别的 agent 的模型 id（例如 Codex 的 `gpt-5.6-sol`），豆包 CLI 不认就整回合报错。桥接现在记住 CLI 自己声明的模型清单，遇到清单外的 id（`session/set_config_option` 的 `configId=model` 或 `session/set_model`）直接回成功并保留当前模型，日志记一行 `model '<id>' is not a Doubao model, kept the current one`；合法 id 仍照常下发。
