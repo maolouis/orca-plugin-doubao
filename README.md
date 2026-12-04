@@ -165,6 +165,11 @@ MIT
 
 面板里的「桥接健康」卡片汇总近 24 小时的卡顿提示、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=180s`、`abort=0`（关闭）、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
 
+## 0.3.10
+
+- 修「Resource not found」（`-32002 sessionNotFound`）：豆包共享服务偶发断开重启会丢掉内存里的活跃会话，bot 接着发 `session/prompt` 就报错（本地记录其实还在）。桥接现在记下最近一条 prompt 与会话 cwd，撞上该错误时自动补 `session/load` 重建会话、再用内部 id 重试原 prompt，最终回包改回 Orca 原始 id 转发，流式更新照常透传——**对 Orca 透明，bot 不再看到 Resource not found**；load 失败才透传原错误。
+- 复现验证：建会话→prompt 成功→杀共享服务→再 prompt，修复后返回 `end_turn`（修复前为 -32002）。详见 `docs/prompt-session-recover.md`。
+
 ## 0.3.9
 
 - 根治「Orca 清除聊天，豆包侧不清理」：豆包 CLI 的 ACP 服务端原本没注册 `session/delete`（回 `-32601`），旧桥接只代答 `{}`、丢本地 id，云端会话与本地 `acp:*` 存储都留着。现在桥接启动时幂等地给 CLI 的 `entry-cli-router` 打补丁，注册真正的 `session/delete`（调 `deleteConversation` 真删云端会话＋对本地键写 null 墓碑），并声明 `delete:{}` 能力；补丁生效时重启共享服务加载新 JS。**CLI 自更新覆盖后下次启动自动重打**，不会静默回退。
