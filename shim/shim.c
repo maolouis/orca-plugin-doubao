@@ -1,4 +1,6 @@
 #include <windows.h>
+#include <winternl.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -780,6 +782,124 @@ static wchar_t *build_child_env(void) {
     return out;
 }
 
+/* ---------- shared service identity hygiene ---------- */
+/* Tool execution runs inside the shared `doubao.exe --type=service`, a per-user
+   singleton spawned on demand by the first acp serve child that needs it. It
+   outlives every session and inherits its spawner's environment, so if the first
+   launcher carried Orca's per-session identity, EVERY later session's commands
+   run as that chat/bot. Stripping the child env (above) keeps future spawns clean;
+   this replaces a service that was already started polluted, so it respawns from
+   a clean child. Coordinated across shim processes with a named mutex. */
+
+static HANDLE proc_open_params(DWORD pid, void **paramsOut) {
+    *paramsOut = NULL;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!h) return NULL;
+    PROCESS_BASIC_INFORMATION pbi;
+    ULONG ret = 0;
+    if (NtQueryInformationProcess(h, ProcessBasicInformation, &pbi, sizeof(pbi), &ret) == 0) {
+        PEB peb;
+        SIZE_T got = 0;
+        if (ReadProcessMemory(h, pbi.PebBaseAddress, &peb, sizeof(peb), &got))
+            *paramsOut = peb.ProcessParameters;
+    }
+    return h;
+}
+
+/* x64 RTL_USER_PROCESS_PARAMETERS: CommandLine UNICODE_STRING at 0x70,
+   Environment pointer at 0x80. */
+static DWORD find_service_pid(void) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    DWORD found = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"doubao.exe") != 0) continue;
+            void *params = NULL;
+            HANDLE h = proc_open_params(pe.th32ProcessID, &params);
+            if (!h) continue;
+            wchar_t cmd[600] = L"";
+            if (params) {
+                struct { USHORT Len; USHORT Max; PVOID Buf; } us;
+                SIZE_T got = 0;
+                ZeroMemory(&us, sizeof(us));
+                if (ReadProcessMemory(h, (BYTE *)params + 0x70, &us, sizeof(us), &got)
+                    && us.Buf && us.Len >= 2 && us.Len < sizeof(cmd) - 2) {
+                    if (ReadProcessMemory(h, us.Buf, cmd, us.Len, &got))
+                        cmd[got / sizeof(wchar_t)] = 0;
+                }
+            }
+            CloseHandle(h);
+            if (wcsstr(cmd, L"--type=service")) { found = pe.th32ProcessID; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+static int service_polluted(DWORD pid) {
+    void *params = NULL;
+    HANDLE h = proc_open_params(pid, &params);
+    if (!h) return 0;
+    int polluted = 0;
+    void *envPtr = NULL;
+    SIZE_T got = 0;
+    if (params && ReadProcessMemory(h, (BYTE *)params + 0x80, &envPtr, sizeof(envPtr), &got) && envPtr) {
+        static wchar_t buf[256 * 1024];
+        SIZE_T total = 0;
+        int done = 0;
+        for (SIZE_T off = 0; off < sizeof(buf) - 4096 && !done; off += 4096) {
+            if (!ReadProcessMemory(h, (BYTE *)envPtr + off, (BYTE *)buf + off, 4096, &got)) break;
+            total += got;
+            for (SIZE_T i = (off > 0 ? off / sizeof(wchar_t) - 1 : 0); i + 1 < total / sizeof(wchar_t); i++)
+                if (buf[i] == 0 && buf[i + 1] == 0) { done = 1; break; }
+            if (got < 4096) break;
+        }
+        if (total >= 2) {
+            buf[total / sizeof(wchar_t)] = 0;
+            buf[total / sizeof(wchar_t) + 1] = 0;
+            for (wchar_t *p = buf; *p; p += wcslen(p) + 1) {
+                for (size_t k = 0; k < sizeof(kStripEnv) / sizeof(kStripEnv[0]); k++) {
+                    size_t n = wcslen(kStripEnv[k]);
+                    if (_wcsnicmp(p, kStripEnv[k], n) == 0 && p[n] == L'=') { polluted = 1; break; }
+                }
+                if (polluted) break;
+            }
+        }
+    }
+    CloseHandle(h);
+    return polluted;
+}
+
+static void ensure_clean_service(void) {
+    HANDLE mtx = CreateMutexW(NULL, FALSE, L"Local\\doubao-acp-svc-clean");
+    if (!mtx) return;
+    DWORD w = WaitForSingleObject(mtx, 15000);
+    if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { CloseHandle(mtx); return; }
+
+    DWORD pid = find_service_pid();
+    if (pid) {
+        int pol = service_polluted(pid);
+        char msg[112];
+        snprintf(msg, sizeof(msg), "SERVICE check pid=%lu polluted=%d", (unsigned long)pid, pol);
+        note(msg);
+        if (pol && getenv("DOUBAO_ACP_SVC_DRYRUN") == NULL) {
+            HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+            if (h) {
+                TerminateProcess(h, 0);
+                WaitForSingleObject(h, 5000);
+                CloseHandle(h);
+                snprintf(msg, sizeof(msg), "SERVICE replaced polluted shared service pid=%lu", (unsigned long)pid);
+                note(msg);
+            }
+        }
+    }
+    ReleaseMutex(mtx);
+    CloseHandle(mtx);
+}
+
 static int spawn_child(int handshake) {
     SECURITY_ATTRIBUTES sa;
     ZeroMemory(&sa, sizeof(sa));
@@ -1508,6 +1628,7 @@ int main(int argc, char **argv) {
     }
 
     gQEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ensure_clean_service();
     if (!spawn_child(0)) {
         note("WATCHDOG first spawn failed");
         return 127;

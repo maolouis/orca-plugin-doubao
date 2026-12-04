@@ -25,7 +25,7 @@ The shim:
 ## Build
 
 ```powershell
-gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c
+gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c -lntdll
 ```
 
 The binary is committed so users do not need a compiler; `shim.c` is committed so the binary can be audited and rebuilt.

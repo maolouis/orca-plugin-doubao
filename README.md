@@ -131,10 +131,10 @@ The built file is git-ignored; the local plugin uses it automatically instead of
 
 ```powershell
 cd shim
-gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c
+gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c -lntdll
 ```
 
-`shim.c` is the entire wrapper: it spawns `doubao.exe acp serve`, relays both directions, rewrites `session/set_config_option` into `session/set_mode`, and keeps both sides' JSON-RPC ids straight. It ignores extra argv (`acp`, `--dangerously-skip-permissions`) that Orca passes to agents.
+`shim.c` is the entire wrapper: it spawns `doubao.exe acp serve`, relays both directions, rewrites `session/set_config_option` into `session/set_mode`, and keeps both sides' JSON-RPC ids straight. It ignores extra argv (`acp`, `--dangerously-skip-permissions`) that Orca passes to agents. It also strips Orca's per-session caller-identity env (`ORCA_AGENT_SESSION_ID`, `ORCA_TERMINAL_HANDLE`, `ORCA_BOT_TOOLS_TOKEN`, `ORCA_MCP_TOKEN`, …) before spawning the CLI, and replaces a shared `--type=service` that was already started with another session's identity, so tool execution never runs as the wrong chat/bot.
 
 ## Known limits
 
