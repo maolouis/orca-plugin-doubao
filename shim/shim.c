@@ -56,6 +56,20 @@ static struct { char id[64]; int kind; } gModelReq[MODEL_REQ_CAP];
    the Orca value so a Kimi chat is not evicted as "outgrown" on its first message. */
 static char gMode[32] = "auto";
 static char gSessionId[128] = "";
+static char gCwd[512] = "";
+/* Transparent prompt recovery: the shared CLI service occasionally disconnects
+   and restarts, dropping its in-memory live sessions. The next session/prompt
+   then fails -32002 (sessionNotFound) even though the local record survives.
+   We stash the last prompt and, on that error, re-load the session and retry the
+   prompt under internal ids, rewriting the final reply back to Orca's id. */
+static char *gLastPromptLine = NULL;
+static char gLastPromptId[64] = "";
+static int gRecStage = 0;            /* 0 idle, 1 awaiting reload, 2 awaiting retry */
+static char gRecOrcaId[64] = "";
+static char gRecSid[128] = "";
+static char *gRecPrompt = NULL;
+#define REC_LOAD_ID  "9960001"
+#define REC_RETRY_ID "9960002"
 static int gSynthetic = 0;
 static volatile LONG gSyntheticConfigReply = 0;
 static wchar_t gLogDir[MAX_PATH] = L"";
@@ -710,10 +724,23 @@ static int handle_orca_line(char *line) {
         return 1;
     }
 
+    if (strstr(line, "\"method\":\"session/new\"") || strstr(line, "\"method\":\"session/load\"")) {
+        char cwd[512] = "";
+        json_string(line, "cwd", cwd, sizeof(cwd));
+        if (cwd[0]) snprintf(gCwd, sizeof(gCwd), "%s", cwd);
+    }
     if (strstr(line, "\"method\":\"session/prompt\"") && strstr(line, "\"sessionId\":\"")) {
         char sid[128] = "";
         json_string(line, "sessionId", sid, sizeof(sid));
         if (sid[0]) snprintf(gSessionId, sizeof(gSessionId), "%s", sid);
+        /* Stash for transparent recovery if the live session was dropped. */
+        char pid[64] = "";
+        request_id(line, pid, sizeof(pid));
+        if (pid[0]) {
+            snprintf(gLastPromptId, sizeof(gLastPromptId), "%s", pid);
+            char *copy = (char *)malloc(strlen(line) + 1);
+            if (copy) { strcpy(copy, line); free(gLastPromptLine); gLastPromptLine = copy; }
+        }
         apply_effort();
     }
     return 0;
@@ -1325,12 +1352,80 @@ static const char *permission_option(const char *line, const char *kind, char *o
     return i ? out : NULL;
 }
 
+/* Replace the top-level "id":<token> value in a JSON-RPC line (in place). */
+static void recover_set_id(char *line, const char *newId) {
+    char *p = strstr(line, "\"id\":");
+    if (!p) return;
+    char *v = p + 5;
+    while (*v == ' ' || *v == '\t') v++;
+    char *e = v;
+    if (*e == '"') { e++; while (*e && *e != '"') { if (*e == '\\' && e[1]) e++; e++; } if (*e) e++; }
+    else { while (*e && *e != ',' && *e != '}' && *e != ' ' && *e != '\t') e++; }
+    size_t tail = strlen(e);
+    memmove(v + strlen(newId), e, tail + 1);
+    memcpy(v, newId, strlen(newId));
+}
+
+static void recover_reset(void) {
+    free(gRecPrompt); gRecPrompt = NULL;
+    gRecStage = 0; gRecOrcaId[0] = 0; gRecSid[0] = 0;
+}
+
 static void handle_child_line(char *line) {
     gLastChildTick = GetTickCount64();
     char id[64];
     if (request_id(line, id, sizeof(id))) pending_done(id);
     /* Consume the tracked request kind once per reply (1/2 = model, 3 = delete). */
     int reqKind = id[0] ? model_req_take(id) : 0;
+
+    /* ---- transparent prompt recovery (see globals) ---- */
+    if (gRecStage == 1 && strcmp(id, REC_LOAD_ID) == 0) {
+        if (strstr(line, "\"error\"")) {
+            char err[256];
+            snprintf(err, sizeof(err),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32002,\"message\":\"Resource not found\",\"data\":{\"sessionId\":\"%s\"}}}",
+                     gRecOrcaId, gRecSid);
+            out_line(err);
+            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", err); fflush(gLogOut); }
+            note("RECOVER reload failed; forwarded sessionNotFound");
+            recover_reset();
+            return;
+        }
+        gRecStage = 2;
+        recover_set_id(gRecPrompt, REC_RETRY_ID);
+        queue_push(gRecPrompt);
+        note("RECOVER session reloaded; retrying prompt");
+        return;
+    }
+    if (gRecStage == 2 && strcmp(id, REC_RETRY_ID) == 0) {
+        recover_set_id(line, gRecOrcaId);
+        snprintf(id, sizeof(id), "%s", gRecOrcaId);
+        note("RECOVER retry reply -> Orca");
+        recover_reset();
+        /* fall through: forward the (re-id'd) reply normally */
+    }
+    if (gRecStage == 0 && strstr(line, "\"error\"") && strstr(line, "-32002") &&
+        id[0] && gLastPromptLine && strcmp(id, gLastPromptId) == 0) {
+        char sid[128] = "";
+        json_string(line, "sessionId", sid, sizeof(sid));
+        if (!sid[0]) snprintf(sid, sizeof(sid), "%s", gSessionId);
+        if (sid[0] && gCwd[0]) {
+            gRecStage = 1;
+            snprintf(gRecOrcaId, sizeof(gRecOrcaId), "%s", id);
+            snprintf(gRecSid, sizeof(gRecSid), "%s", sid);
+            gRecPrompt = gLastPromptLine; gLastPromptLine = NULL; gLastPromptId[0] = 0;
+            /* gCwd came from json_string, i.e. it is still JSON-escaped (\\ for
+               each backslash); insert it raw so the CLI parses the real path. */
+            char load[2048];
+            snprintf(load, sizeof(load),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%s,\"method\":\"session/load\",\"params\":{\"sessionId\":\"%s\",\"cwd\":\"%s\",\"mcpServers\":[]}}",
+                     REC_LOAD_ID, sid, gCwd);
+            queue_push(load);
+            note("RECOVER prompt sessionNotFound; reloading session");
+            return;
+        }
+    }
+
     /* Unpatched CLI has no session/delete: answer {} so Orca's probe works. */
     if (reqKind == 3 && strstr(line, "\"error\"") && strstr(line, "-32601")) {
         char reply[128];
