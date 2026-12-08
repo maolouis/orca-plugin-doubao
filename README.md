@@ -45,11 +45,12 @@ $orca = "$env:LOCALAPPDATA\Programs\Orca\resources\bin\orca.exe"
 Then:
 
 1. Open the **Doubao ACP** panel in the right sidebar.
-2. Click **Install / repair bridge** — it downloads the pinned shim release asset (SHA-256 checked), or uses `assets/doubao-acp-shim.exe` if you built it locally, and points Orca's `agentCmdOverrides.kimi` at it. Orca's settings database is backed up first.
-3. Restart Orca.
-4. Start a chat with **Kimi**; it is answered by Doubao.
+2. Click **Install / repair bridge** — it downloads the pinned shim release asset (SHA-256 checked), or uses `assets/doubao-acp-shim.exe` if you built it locally, and shows the override line to apply.
+3. Paste that path into **Settings → Agent command overrides (`agentCmdOverrides`) → kimi**. The plugin deliberately does not write Orca's settings database (directory policy: plugins manage only their own files).
+4. Restart Orca.
+5. Start a chat with **Kimi**; it is answered by Doubao.
 
-`Roll back` removes the override. `Logs` shows the shim's ACP traffic.
+`Roll back` removes the kimi override entry for you to delete in Settings and deletes everything the plugin installed; `Logs` shows the shim's watchdog log.
 
 ## Settings
 
@@ -118,12 +119,13 @@ The script creates a temporary volume shadow copy of the drive that holds the Do
 | Shim | `%LOCALAPPDATA%\doubao-acp\bin\doubao-acp-shim.exe` |
 | Reasoning effort | `%LOCALAPPDATA%\doubao-acp\bin\doubao-acp-effort.txt` |
 | Quota cookie | `%LOCALAPPDATA%\doubao-acp\doubao-cookie.txt` |
-| Shim logs | `%LOCALAPPDATA%\doubao-acp\bin\logs\`: `shim.log`, `acp-in.log`, `acp-out.log`, `doubao-acp.err.log` |
-| Orca settings DB | `%APPDATA%\orca\profiles\local-default\profile-state.db` |
-| Orca model catalog | `%APPDATA%\orca\agent-model-catalog.db` |
-| Settings backups | `%LOCALAPPDATA%\doubao-acp\backups\` |
+| Shim log | `%LOCALAPPDATA%\doubao-acp\bin\logs\`: `shim.log` (watchdog metadata, 8 MiB cap + `<file>.1` rotation) |
+| Full ACP traffic (opt-in) | Same folder: `acp-in.log` / `acp-out.log`, only when `DOUBAO_ACP_LOG_FULL=1` |
+| Orca settings DB | `%APPDATA%\orca\profiles\local-default\profile-state.db` — **read-only** for status display |
 
-The plugin reads only the `settings` row (`agentCmdOverrides`) and writes it back with a fresh SHA-256 and revision, exactly as Orca does. It backs up `profile-state.db`, `-wal` and `-shm` before every write.
+Replacing an already-installed copy (the panel supports reinstall) parks a locked binary as `doubao-acp-shim.exe.old-<timestamp>` / `.running-<timestamp>`; **Roll back** and **Deactivate** delete those too.
+
+The plugin never writes `profile-state.db`: no `UPDATE`, no revision bump, no database backup copies. It opens the `settings` row read-only solely to report whether the kimi slot points at the shim.
 
 ## Build the shim yourself
 
@@ -134,7 +136,18 @@ cd shim
 gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c -lntdll
 ```
 
-`shim.c` is the entire wrapper: it spawns `doubao.exe acp serve`, relays both directions, rewrites `session/set_config_option` into `session/set_mode`, and keeps both sides' JSON-RPC ids straight. It ignores extra argv (`acp`, `--dangerously-skip-permissions`) that Orca passes to agents. It also strips Orca's per-session caller-identity env (`ORCA_AGENT_SESSION_ID`, `ORCA_TERMINAL_HANDLE`, `ORCA_BOT_TOOLS_TOKEN`, `ORCA_MCP_TOKEN`, …) before spawning the CLI, and replaces a shared `--type=service` that was already started with another session's identity, so tool execution never runs as the wrong chat/bot.
+`shim.c` is the entire wrapper: it spawns `doubao.exe acp serve`, relays both directions, rewrites `session/set_config_option` into `session/set_mode`, and keeps both sides' JSON-RPC ids straight. It ignores extra argv (`acp`, `--dangerously-skip-permissions`) that Orca passes to agents. It also strips Orca's per-session caller-identity env (`ORCA_AGENT_SESSION_ID`, `ORCA_TERMINAL_HANDLE`, `ORCA_BOT_TOOLS_TOKEN`, `ORCA_MCP_TOKEN`, …) from **its own child** before spawning the CLI. It never patches the vendor CLI bundle and never terminates another `doubao.exe` process.
+
+## Optional: real `session/delete`
+
+The Doubao CLI's ACP server does not register `session/delete` (it answers `-32601`), so the shim degrades gracefully with `{}` and Orca's model-catalog probe still works. Deleting cloud history requires an **explicit, reversible** patch of the installed CLI, run by you:
+
+```powershell
+node tools\patch-doubao-cli-session-delete.js "$env:LOCALAPPDATA\doubao_cli\app\current\resources\js_app\entry-cli-router\main.js"
+node tools\restore-doubao-cli.js "$env:LOCALAPPDATA\doubao_cli\app\current\resources\js_app\entry-cli-router\main.js"   # revert
+```
+
+The patch keeps `<main.js>.before-session-delete`; a CLI self-update simply overwrites it (re-run the patch if you want deletion back). `Deactivate` and `Roll back` restore that backup if it exists.
 
 ## Known limits
 
@@ -147,7 +160,7 @@ gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c -lntdll
 
 这是把豆包 CLI 的 ACP 服务接进 Orca 的非官方插件。Orca 的插件清单目前没有“注册新 agent”这类贡献点，所以它把豆包挂到 Orca 内置的 **Kimi** 槽位：在 Orca 里点 Kimi 聊天，实际由豆包回答，消耗豆包账号额度，不需要 API key。
 
-安装：装上插件后，右侧栏打开 **豆包 ACP**，点 **安装 / 修复桥接**，重启 Orca，即可在 Kimi 里和豆包对话。**回滚**会删掉 `agentCmdOverrides.kimi`，恢复 Orca 原来的 Kimi。
+安装：装上插件后，右侧栏打开 **豆包 ACP**，点 **安装 / 修复桥接**，把面板给出的路径填进 **设置 → Agent 命令覆盖（agentCmdOverrides）→ kimi**，重启 Orca，即可在 Kimi 里和豆包对话（插件不代写 Orca 设置）。**回滚**会清掉插件装的所有文件，并提示你在设置里删掉 kimi 槽位，恢复 Orca 原来的 Kimi。
 
 思考强度直接用输入框里的 **模型** 按钮选：按钮会同时显示模型和当前档位（低 / 中 / 高 / 极高 / 最高），选完下一轮对话生效，不用重启 Orca；当前模型不支持的档位会自动退到最高可用档。插件面板不再单独放思考强度卡片。Orca 原生模型选择器只有在 `agent-model-catalog.db` 里带有每个模型的 `efforts` 时才会显示思考强度；运行 `py -3 tools/patch-orca-effort-catalog.py` 会把 `doubao model list --json` 的 17 个模型档位写进 catalog（先备份），重启 Orca 后即可在原生选择器里选。原生菜单的档位文案来自 Orca 自带中文语言包，而插件语言包只对市场安装生效；本地开发插件要再跑一次 `py -3 tools/patch-orca-locale-zh.py`（会备份原文件），然后完全退出并重开 Orca，原生菜单才会显示“低 / 中 / 高 / 极高 / 最高”。
 
@@ -165,6 +178,16 @@ MIT
 
 面板里的「桥接健康」卡片汇总近 24 小时的卡顿提示、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=180s`、`abort=0`（关闭）、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
 
+## 0.3.11
+
+- 按 Orca 目录审核（issue #3）五项整改，插件只管理自有文件：
+  1. **不再写 Orca 私有库**：删除全部 `profile-state.db` 写入与 `backupDb()` 全量副本；状态检测改只读打开；`agentCmdOverrides.kimi` 改由你在 Orca 设置里手动粘贴（worker 只有 `settings:own`，没有写全局设置的受支持接口）。
+  2. **不再自动改 CLI**：移除启动时对 `entry-cli-router/main.js` 的自动补丁；`session/delete` 仍转发，未补丁时回 `{}` 优雅降级；真删改为显式、带备份、可还原的 `tools/patch-doubao-cli-session-delete.js` + `tools/restore-doubao-cli.js`。
+  3. **不再杀无关进程**：删除共享 `doubao.exe --type=service` 的检测与 `TerminateProcess`；仍只剥离**自己子进程**的单会话身份变量。
+  4. **补 `deactivate` 与彻底清理**：卸载/禁用时清掉 shim、`.old-*`/`.running-*`、日志、cookie、effort、备份目录，并从备份还原被显式补丁的 `main.js`；回滚走同一套清理。
+  5. **聊天日志默认关**：`acp-in/out.log` 只在 `DOUBAO_ACP_LOG_FULL=1` 时开启，8 MiB 上限并轮转为 `.1`；`shim.log` 同样限容。
+- 验证：`gcc -Wall -Wextra` 零警告；`esbuild` 转译通过；`deactivate` 沙箱清理 9 项全过；实测默认不产生全量日志、opt-in 才产生、vendor `main.js` 哈希运行前后不变。详见 `docs/directory-review-fix.md`。
+
 ## 0.3.10
 
 - 修「Resource not found」（`-32002 sessionNotFound`）：豆包共享服务偶发断开重启会丢掉内存里的活跃会话，bot 接着发 `session/prompt` 就报错（本地记录其实还在）。桥接现在记下最近一条 prompt 与会话 cwd，撞上该错误时自动补 `session/load` 重建会话、再用内部 id 重试原 prompt，最终回包改回 Orca 原始 id 转发，流式更新照常透传——**对 Orca 透明，bot 不再看到 Resource not found**；load 失败才透传原错误。
@@ -172,7 +195,7 @@ MIT
 
 ## 0.3.9
 
-- 根治「Orca 清除聊天，豆包侧不清理」：豆包 CLI 的 ACP 服务端原本没注册 `session/delete`（回 `-32601`），旧桥接只代答 `{}`、丢本地 id，云端会话与本地 `acp:*` 存储都留着。现在桥接启动时幂等地给 CLI 的 `entry-cli-router` 打补丁，注册真正的 `session/delete`（调 `deleteConversation` 真删云端会话＋对本地键写 null 墓碑），并声明 `delete:{}` 能力；补丁生效时重启共享服务加载新 JS。**CLI 自更新覆盖后下次启动自动重打**，不会静默回退。
+- 根治「Orca 清除聊天，豆包侧不清理」：豆包 CLI 的 ACP 服务端原本没注册 `session/delete`（回 `-32601`），旧桥接只代答 `{}`、丢本地 id，云端会话与本地 `acp:*` 存储都留着。当时桥接启动时幂等地给 CLI 的 `entry-cli-router` 打补丁，注册真正的 `session/delete`（调 `deleteConversation` 真删云端会话＋对本地键写 null 墓碑），并声明 `delete:{}` 能力；补丁生效时重启共享服务加载新 JS。**（0.3.11 起自动补丁与重启共享服务已移除，改为你显式运行补丁脚本。）**
 - `session/delete` 改为转发给 CLI；仅当未补丁 CLI 回 `-32601` 时才回退 `{}`（保住 Orca 模型目录探针）。
 - 已端到端验证：删除返回 `{}`、云端会话不可见、`session/load` 回 `-32002`、重复打补丁幂等拒绝。详见 `docs/session-delete-root-fix.md`。
 
@@ -181,7 +204,7 @@ MIT
 - 修「Kimi isn't signed in.」误报：桥接自己生成的错误原来统一用 JSON-RPC `-32000`，而 ACP 把 `-32000` 定义为「需要认证」，Orca 据此渲染成未登录文案和 Sign in 按钮（超时/中止后紧跟两处未登录提示即此）。现在改用 `-32603`（内部错误）。
 - 修回合结束后看门狗仍在计时：`session/set_config_option(mode)` 的合成回包用只认字符串的解析读 `id`，而 Orca 的 id 是数字（`"id":3`），挂起记录没清、30 秒后仍报 `aborted stalled request id=3`。改用 `request_id()` 后数字 id 也能正确清账。
 - 模型兜底再加固：桥接转发的模型设置请求若仍被 CLI 回 `Unknown model`（清单内但本账号不可用等），就地改写成成功并保留当前模型，不再丢整回合。
-- 修共享后台串会话身份（`ORCA_AGENT_SESSION_ID` / `ORCA_TERMINAL_HANDLE` / `ORCA_BOT_TOOLS_TOKEN` / `ORCA_MCP_TOKEN` 等）：工具执行跑在按用户单例、跨会话常驻的 `doubao.exe --type=service` 里，它会继承首个拉起者的环境，导致后续所有会话的命令都以第一个 chat/bot 的身份执行。桥接现在①拉起 CLI 前剥离这些单会话变量；②启动时检测已被污染的共享服务并替换它，让它从干净的子进程重新拉起（宿主级 `ORCA_USER_DATA_PATH` 等保留）。带 `DOUBAO_ACP_SVC_DRYRUN` 可只检测不替换。
+- 修共享后台串会话身份（`ORCA_AGENT_SESSION_ID` / `ORCA_TERMINAL_HANDLE` / `ORCA_BOT_TOOLS_TOKEN` / `ORCA_MCP_TOKEN` 等）：工具执行跑在按用户单例、跨会话常驻的 `doubao.exe --type=service` 里，它会继承首个拉起者的环境，导致后续所有会话的命令都以第一个 chat/bot 的身份执行。桥接现在①拉起 CLI 前剥离这些单会话变量；②启动时检测已被污染的共享服务并替换它，让它从干净的子进程重新拉起（宿主级 `ORCA_USER_DATA_PATH` 等保留）。带 `DOUBAO_ACP_SVC_DRYRUN` 可只检测不替换。**（0.3.11 起第②步已移除：只剥离自己子进程的环境，不再检测/终止共享服务。）**
 - 编译需要 `-lntdll`（已在两处 README 同步）。
 
 ## 0.3.7
