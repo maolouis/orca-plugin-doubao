@@ -21,7 +21,7 @@ const DEFAULT_SHIM_DIR = join(LOCALAPPDATA, 'doubao-acp', 'bin')
 const SHIM_NAME = 'doubao-acp-shim.exe'
 const SHIM_ASSET = join('assets', SHIM_NAME)
 /** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch the pinned release asset. */
-const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.11/doubao-acp-shim.exe'
+const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.12/doubao-acp-shim.exe'
 const SHIM_SHA256 = '7f340b832c50f88850c015334a2adcf004b2e06d9fb2f7168264c06a251582f3'
 const EFFORT_NAME = 'doubao-acp-effort.txt'
 const EFFORT_VALUES = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -518,20 +518,26 @@ function overrideSnippet(shimExe: string): Record<string, unknown> {
 }
 
 /** Remove every artifact this plugin owns, and revert any opt-in CLI patch.
- *  Never touches Orca's databases. Safe to call from restore/deactivate. */
-function cleanupPluginArtifacts(): string[] {
+ *  Never touches Orca's databases. Only runs for an explicit rollback/uninstall,
+ *  never on a plain worker reload (see `deactivate`). */
+function cleanupPluginArtifacts(opts: { shimDir?: string } = {}): string[] {
   const removed: string[] = []
-  const shimDir = DEFAULT_SHIM_DIR
+  const shimDir = opts.shimDir ?? DEFAULT_SHIM_DIR
   // shim binary + rotated/locked siblings
   try {
     for (const name of readdirSync(shimDir)) {
-      if (name === SHIM_NAME || name.startsWith(`${SHIM_NAME}.old-`) || name.startsWith(`${SHIM_NAME}.running-`)) {
+      if (
+        name === SHIM_NAME ||
+        name.startsWith(`${SHIM_NAME}.old-`) ||
+        name.startsWith(`${SHIM_NAME}.running-`) ||
+        name.startsWith(`${SHIM_NAME}.before-`)
+      ) {
         const p = join(shimDir, name)
         try {
           rmSync(p, { force: true })
           removed.push(p)
         } catch {
-          // in use: park it so a later deactivate can finish the job
+          // in use: park it so a later call can finish the job
           try {
             renameSync(p, join(shimDir, `${SHIM_NAME}.running-${Date.now()}`))
             removed.push(`${p} (parked)`)
@@ -540,8 +546,8 @@ function cleanupPluginArtifacts(): string[] {
       }
     }
   } catch { /* dir absent */ }
-  // logs, effort, cookie, db-backup dir
-  for (const p of [join(shimDir, 'logs'), join(dirname(shimDir), EFFORT_NAME), USAGE_COOKIE, BACKUP_ROOT]) {
+  // logs, effort (lives NEXT TO the exe), cookie, db-backup dir
+  for (const p of [join(shimDir, 'logs'), join(shimDir, EFFORT_NAME), USAGE_COOKIE, BACKUP_ROOT]) {
     try {
       if (existsSync(p)) {
         rmSync(p, { recursive: true, force: true })
@@ -722,10 +728,35 @@ export default function activate(orca: OrcaWorkerApi): void {
   }))
 }
 
-/** Orca calls this when the plugin is disabled/uninstalled. Release timers and
- *  remove every artifact the plugin owns (shim, rotated copies, logs, cookie,
- *  effort file, backups) and revert any opt-in CLI patch. Never writes Orca's db. */
-export function deactivate(): void {
+/** True when Orca's kimi slot still launches our shim, i.e. this plugin is in
+ *  active use. Read-only; a missing/unreadable DB counts as "not wired". */
+async function bridgeStillWired(): Promise<boolean> {
+  try {
+    if (!existsSync(DB)) return false
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(DB, { readOnly: true })
+    try {
+      const row = db.prepare("select payload from profile_state_documents where domain='settings'").get() as
+        | { payload: string }
+        | undefined
+      if (!row) return false
+      const settings = JSON.parse(row.payload) as { agentCmdOverrides?: Record<string, string> }
+      const override = settings.agentCmdOverrides?.kimi
+      if (!override) return false
+      return override.toLowerCase().endsWith(SHIM_NAME)
+    } finally {
+      db.close()
+    }
+  } catch {
+    return false
+  }
+}
+
+/** Orca calls this when the worker stops — including an ordinary dev reload.
+ *  Release timers here, but delete files ONLY when the bridge is no longer
+ *  wired: unloading/rolling back is explicit, while a reload must never
+ *  delete the shim (or its logs) that the live Kimi slot is still launching. */
+export async function deactivate(): Promise<void> {
   for (const dispose of disposers.splice(0)) {
     try {
       dispose()
@@ -734,7 +765,7 @@ export function deactivate(): void {
     }
   }
   try {
-    cleanupPluginArtifacts()
+    if (!(await bridgeStillWired())) cleanupPluginArtifacts()
   } catch {
     // best effort
   }

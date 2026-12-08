@@ -178,6 +178,12 @@ MIT
 
 面板里的「桥接健康」卡片汇总近 24 小时的卡顿提示、超时中止、CLI 重启次数，异常时红/黄徽标。阈值默认 `warn=180s`、`abort=0`（关闭）、非 prompt 请求 `30s`，改 `doubao-acp-watchdog.txt`（与 exe 同目录，`warn=120000` 这种毫秒写法）或环境变量 `DOUBAO_ACP_WARN_MS` / `DOUBAO_ACP_ABORT_MS` / `DOUBAO_ACP_REQUEST_MS` 即可。
 
+## 0.3.12
+
+- 修 0.3.11 的回归：`deactivate` 原本无条件删除 shim、`.old-*`、日志、cookie 等，而 **dev 插件每次重载也会走 `deactivate`**，于是重载一次就把正在用的 `doubao-acp-shim.exe` 连同 `logs/` 删掉（Kimi 槽位仍指向该路径 → 桥接直接不可用，且日志丢失无法排查）。
+- 现在 `deactivate` 先**只读**检查 Orca 的 `agentCmdOverrides.kimi` 是否仍指向本 shim：仍指向（插件在用，含普通重载）→ 只释放定时器、不动文件；已解除（真的卸载/回滚）→ 才执行完整清理。`回滚`/`卸载` 仍是一次性清干净（shim、`.old-*`/`.running-*`/`.before-*`、`logs/`、cookie、effort、备份目录，并还原被显式补丁的 `main.js`）。
+- 更正 effort 路径：`doubao-acp-effort.txt` 实际与 exe 同目录（`bin\`），清理原先指向了上一级目录，会漏删。
+
 ## 0.3.11
 
 - 按 Orca 目录审核（issue #3）五项整改，插件只管理自有文件：

@@ -42,12 +42,16 @@ explicit step that must also repoint `SHIM_RELEASE_URL` / `SHIM_SHA256` at the n
 
 ## 4. Complete cleanup + `deactivate` export
 
-- Added `export function deactivate()` (Orca awaits it before stopping the worker):
-  clears all timers via `disposers`, then `cleanupPluginArtifacts()`.
-- `cleanupPluginArtifacts()` removes: the shim binary, `.old-*` / `.running-*` rotated
-  copies (parking locked ones), `logs/`, the effort file, the cookie file, the whole
-  `backups/` dir, and reverts an opt-in CLI patch from its backup.
-- `restore` runs the same cleanup. Nothing plugin-owned is left behind.
+- Added `export async function deactivate()` (Orca awaits it before stopping the worker):
+  clears all timers via `disposers`, then cleans up **only if the bridge is no longer
+  wired** (`bridgeStillWired()` reads `agentCmdOverrides.kimi` read-only). A plain
+  worker reload while Kimi still launches the shim must never delete a live binary or
+  its logs; an actual uninstall/rollback does.
+- `cleanupPluginArtifacts()` removes: the shim binary, `.old-*` / `.running-*` /
+  legacy `.before-*` copies (parking locked ones), `logs/`, the effort file (next to
+  the exe), the cookie file, the whole `backups/` dir, and reverts an opt-in CLI patch
+  from its backup.
+- `restore` runs the same cleanup unconditionally. Nothing plugin-owned is left behind.
 
 ## 5. Bounded, opt-in chat traffic logging
 
