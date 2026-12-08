@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <direct.h>
 #include <errno.h>
-#include "delete_handler.h"
 
 /* Orca <-> Doubao ACP shim
  *  - answers Orca's "--version" probe (Kimi chats need >= 2.5.0)
@@ -36,6 +35,13 @@
 #define FAST_DEATH_LIMIT 3
 
 static FILE *gLogIn, *gLogOut;
+/* Full JSON-RPC chat payloads are opt-in (DOUBAO_ACP_LOG_FULL=1). Default off:
+   only watchdog metadata goes to shim.log. When on, each traffic log is capped
+   and rotated (current + one .1 archive) so it can never grow unbounded. */
+static int gFullLog = 0;
+static wchar_t gInPath[MAX_PATH * 2] = L"";
+static wchar_t gOutPath[MAX_PATH * 2] = L"";
+#define LOG_CAP_BYTES (8 * 1024 * 1024)
 static char gConfigOptions[8192] = "[]";
 /* Model ids the CLI itself advertised. A bot can carry a model id from another
    agent (a Codex id picked in the model chip lands in a Kimi bot), and Doubao
@@ -79,6 +85,7 @@ static wchar_t gLogDir[MAX_PATH] = L"";
 static char gEffortFile[MAX_PATH] = "";
 
 static CRITICAL_SECTION gOutLock;   /* serialises writes to Orca's stdout */
+static CRITICAL_SECTION gLogLock;   /* serialises traffic-log writes + rotation */
 static CRITICAL_SECTION gStateLock; /* child handles, pending table, queue */
 static HANDLE gChildIn = NULL, gChildOut = NULL, gChildProc = NULL;
 static LONG gChildGen = 0;
@@ -148,10 +155,39 @@ static void init_log_dir(void) {
     }
 }
 
+/* Rotate path -> path.1 once it exceeds cap, so no log grows unbounded. */
+static int rotate_if_big(const wchar_t *path, long long cap) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fa)) return 0;
+    long long size = ((long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    if (size < cap) return 0;
+    wchar_t old[MAX_PATH * 2];
+    _snwprintf(old, MAX_PATH * 2, L"%s.1", path);
+    DeleteFileW(old);
+    MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+    return 1;
+}
+
+/* Reopen the opt-in traffic logs after rotation (called from the watchdog). */
+static void cap_full_logs(void) {
+    if (!gFullLog) return;
+    EnterCriticalSection(&gLogLock);
+    if (gInPath[0] && rotate_if_big(gInPath, LOG_CAP_BYTES)) {
+        EnterCriticalSection(&gLogLock); if (gLogIn) fclose(gLogIn);; LeaveCriticalSection(&gLogLock);
+        gLogIn = _wfopen(gInPath, L"ab");
+    }
+    if (gOutPath[0] && rotate_if_big(gOutPath, LOG_CAP_BYTES)) {
+        EnterCriticalSection(&gLogLock); if (gLogOut) fclose(gLogOut);; LeaveCriticalSection(&gLogLock);
+        gLogOut = _wfopen(gOutPath, L"ab");
+    }
+    LeaveCriticalSection(&gLogLock);
+}
+
 static void note(const char *msg) {
     if (gLogDir[0] == 0) return;
     wchar_t path[MAX_PATH];
     join_path_w(path, MAX_PATH, gLogDir, L"shim.log");
+    rotate_if_big(path, LOG_CAP_BYTES);
     FILE *f = _wfopen(path, L"ab");
     if (!f) return;
     SYSTEMTIME st; GetLocalTime(&st);
@@ -423,7 +459,7 @@ static void send_error(const char *id, const char *message) {
              "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32603,\"message\":\"%s\"}}",
              id, esc);
     out_line(line);
-    if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", line); fflush(gLogOut); }
+    EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", line); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
 }
 
 static void send_notice(const char *text) {
@@ -597,7 +633,7 @@ static int handle_orca_line(char *line) {
                      "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
                      id[0] ? id : "1", gConfigOptions);
             out_line(reply);
-            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+            EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
             if (id[0]) pending_done(id);
             snprintf(log, sizeof(log), "model '%.80s' is not a Doubao model, kept the current one", value);
             note(log);
@@ -615,7 +651,7 @@ static int handle_orca_line(char *line) {
             snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}",
                      id[0] ? id : "1");
             out_line(reply);
-            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+            EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
             if (id[0]) pending_done(id);
             snprintf(log, sizeof(log), "model '%.80s' is not a Doubao model, kept the current one", mid);
             note(log);
@@ -717,8 +753,8 @@ static int handle_orca_line(char *line) {
                  "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
                  id[0] ? id : "3", replyConfig);
         out_line(reply);
-        if (gLogIn) fprintf(gLogIn, "[shim] %s\n", forward);
-        if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+        EnterCriticalSection(&gLogLock); if (gLogIn) fprintf(gLogIn, "[shim] %s\n", forward);; LeaveCriticalSection(&gLogLock);
+        EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
         /* Answered by the shim, not the CLI: drop the watchdog entry. */
         if (id[0]) pending_done(id);
         return 1;
@@ -802,186 +838,14 @@ static wchar_t *build_child_env(void) {
 }
 
 /* ---------- shared service identity hygiene ---------- */
-/* Tool execution runs inside the shared `doubao.exe --type=service`, a per-user
-   singleton spawned on demand by the first acp serve child that needs it. It
-   outlives every session and inherits its spawner's environment, so if the first
-   launcher carried Orca's per-session identity, EVERY later session's commands
-   run as that chat/bot. Stripping the child env (above) keeps future spawns clean;
-   this replaces a service that was already started polluted, so it respawns from
-   a clean child. Coordinated across shim processes with a named mutex. */
-
-static HANDLE proc_open_params(DWORD pid, void **paramsOut) {
-    *paramsOut = NULL;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-    if (!h) return NULL;
-    PROCESS_BASIC_INFORMATION pbi;
-    ULONG ret = 0;
-    if (NtQueryInformationProcess(h, ProcessBasicInformation, &pbi, sizeof(pbi), &ret) == 0) {
-        PEB peb;
-        SIZE_T got = 0;
-        if (ReadProcessMemory(h, pbi.PebBaseAddress, &peb, sizeof(peb), &got))
-            *paramsOut = peb.ProcessParameters;
-    }
-    return h;
-}
-
-/* x64 RTL_USER_PROCESS_PARAMETERS: CommandLine UNICODE_STRING at 0x70,
-   Environment pointer at 0x80. */
-static DWORD find_service_pid(void) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    PROCESSENTRY32W pe;
-    pe.dwSize = sizeof(pe);
-    DWORD found = 0;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (_wcsicmp(pe.szExeFile, L"doubao.exe") != 0) continue;
-            void *params = NULL;
-            HANDLE h = proc_open_params(pe.th32ProcessID, &params);
-            if (!h) continue;
-            wchar_t cmd[600] = L"";
-            if (params) {
-                struct { USHORT Len; USHORT Max; PVOID Buf; } us;
-                SIZE_T got = 0;
-                ZeroMemory(&us, sizeof(us));
-                if (ReadProcessMemory(h, (BYTE *)params + 0x70, &us, sizeof(us), &got)
-                    && us.Buf && us.Len >= 2 && us.Len < sizeof(cmd) - 2) {
-                    if (ReadProcessMemory(h, us.Buf, cmd, us.Len, &got))
-                        cmd[got / sizeof(wchar_t)] = 0;
-                }
-            }
-            CloseHandle(h);
-            if (wcsstr(cmd, L"--type=service")) { found = pe.th32ProcessID; break; }
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-    return found;
-}
-
-static int service_polluted(DWORD pid) {
-    void *params = NULL;
-    HANDLE h = proc_open_params(pid, &params);
-    if (!h) return 0;
-    int polluted = 0;
-    void *envPtr = NULL;
-    SIZE_T got = 0;
-    if (params && ReadProcessMemory(h, (BYTE *)params + 0x80, &envPtr, sizeof(envPtr), &got) && envPtr) {
-        static wchar_t buf[256 * 1024];
-        SIZE_T total = 0;
-        int done = 0;
-        for (SIZE_T off = 0; off < sizeof(buf) - 4096 && !done; off += 4096) {
-            if (!ReadProcessMemory(h, (BYTE *)envPtr + off, (BYTE *)buf + off, 4096, &got)) break;
-            total += got;
-            for (SIZE_T i = (off > 0 ? off / sizeof(wchar_t) - 1 : 0); i + 1 < total / sizeof(wchar_t); i++)
-                if (buf[i] == 0 && buf[i + 1] == 0) { done = 1; break; }
-            if (got < 4096) break;
-        }
-        if (total >= 2) {
-            buf[total / sizeof(wchar_t)] = 0;
-            buf[total / sizeof(wchar_t) + 1] = 0;
-            for (wchar_t *p = buf; *p; p += wcslen(p) + 1) {
-                for (size_t k = 0; k < sizeof(kStripEnv) / sizeof(kStripEnv[0]); k++) {
-                    size_t n = wcslen(kStripEnv[k]);
-                    if (_wcsnicmp(p, kStripEnv[k], n) == 0 && p[n] == L'=') { polluted = 1; break; }
-                }
-                if (polluted) break;
-            }
-        }
-    }
-    CloseHandle(h);
-    return polluted;
-}
-
-/* Idempotently patch the vendor CLI's entry-cli-router so session/delete is
-   real (cloud delete + local tombstones). Returns 1 only when this call changed
-   the file, meaning a running service must reload it. Survives CLI self-update:
-   each shim start re-checks and re-applies. Single source: tools/delete-handler.txt. */
-static int patch_cli_js(void) {
-    if (getenv("DOUBAO_ACP_SVC_DRYRUN")) return 0;
-    wchar_t localAppData[MAX_PATH];
-    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) == 0) return 0;
-    wchar_t path[MAX_PATH * 2];
-    _snwprintf(path, MAX_PATH * 2,
-        L"%s\\doubao_cli\\app\\current\\resources\\js_app\\entry-cli-router\\main.js", localAppData);
-    FILE *f = _wfopen(path, L"rb");
-    if (!f) return 0;
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    if (n <= 0 || n > 8 * 1024 * 1024) { fclose(f); return 0; }
-    char *buf = (char *)malloc((size_t)n + 1);
-    if (!buf) { fclose(f); return 0; }
-    size_t rd = fread(buf, 1, (size_t)n, f); fclose(f);
-    buf[rd] = 0;
-    if (strstr(buf, ".onRequest(\"session/delete\"")) { free(buf); return 0; }
-    const char *anchor = ".onRequest(\"session/prompt\"";
-    char *at = strstr(buf, anchor);
-    if (!at) { free(buf); note("JS patch: anchor not found, skipped"); return 0; }
-    size_t hlen = strlen(kDeleteHandler);
-    size_t pre = (size_t)(at - buf);
-    size_t newlen = rd + hlen;
-    char *out = (char *)malloc(newlen + 1);
-    if (!out) { free(buf); return 0; }
-    memcpy(out, buf, pre);
-    memcpy(out + pre, kDeleteHandler, hlen);
-    memcpy(out + pre + hlen, at, rd - pre);
-    out[newlen] = 0;
-    free(buf);
-    const char *capFrom = "sessionCapabilities:{list:{}}";
-    const char *capTo = "sessionCapabilities:{list:{},delete:{}}";
-    char *cp = strstr(out, capFrom);
-    if (cp) {
-        size_t flen = strlen(capFrom), tlen = strlen(capTo), cpre = (size_t)(cp - out);
-        size_t nlen = newlen - flen + tlen;
-        char *o2 = (char *)malloc(nlen + 1);
-        if (o2) {
-            memcpy(o2, out, cpre);
-            memcpy(o2 + cpre, capTo, tlen);
-            memcpy(o2 + cpre + tlen, cp + flen, newlen - cpre - flen);
-            o2[nlen] = 0;
-            free(out); out = o2; newlen = nlen;
-        }
-    }
-    wchar_t tmp[MAX_PATH * 2];
-    _snwprintf(tmp, MAX_PATH * 2, L"%s.patch-tmp", path);
-    FILE *w = _wfopen(tmp, L"wb");
-    int ok = 0;
-    if (w) { if (fwrite(out, 1, newlen, w) == newlen) ok = 1; fclose(w); }
-    free(out);
-    if (ok && MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        note("JS patch: session/delete installed into CLI");
-        return 1;
-    }
-    DeleteFileW(tmp);
-    note("JS patch: write failed");
-    return 0;
-}
-
-static void ensure_clean_service(void) {
-    HANDLE mtx = CreateMutexW(NULL, FALSE, L"Local\\doubao-acp-svc-clean");
-    if (!mtx) return;
-    DWORD w = WaitForSingleObject(mtx, 15000);
-    if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { CloseHandle(mtx); return; }
-
-    int jsChanged = patch_cli_js();
-    DWORD pid = find_service_pid();
-    if (pid) {
-        int pol = service_polluted(pid);
-        char msg[112];
-        snprintf(msg, sizeof(msg), "SERVICE check pid=%lu polluted=%d jsChanged=%d", (unsigned long)pid, pol, jsChanged);
-        note(msg);
-        if ((pol || jsChanged) && getenv("DOUBAO_ACP_SVC_DRYRUN") == NULL) {
-            HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
-            if (h) {
-                TerminateProcess(h, 0);
-                WaitForSingleObject(h, 5000);
-                CloseHandle(h);
-                snprintf(msg, sizeof(msg), "SERVICE replaced shared service pid=%lu (polluted=%d jsChanged=%d)", (unsigned long)pid, pol, jsChanged);
-                note(msg);
-            }
-        }
-    }
-    ReleaseMutex(mtx);
-    CloseHandle(mtx);
-}
+/* Directory policy: the shim must not modify the vendor CLI bundle nor
+   terminate unrelated doubao.exe processes. The former auto-patch of
+   entry-cli-router/main.js and the polluted-service replacement were removed.
+   session/delete is forwarded and falls back to {} on -32601 (unpatched CLI);
+   real deletion is an explicit, backed-up user action via
+   tools/patch-doubao-cli-session-delete.js + tools/restore-doubao-cli.js.
+   Per-session identity isolation still applies to OUR OWN child via
+   build_child_env() above; we never touch other processes. */
 
 static int spawn_child(int handshake) {
     SECURITY_ATTRIBUTES sa;
@@ -1198,7 +1062,7 @@ static DWORD WINAPI upstream(LPVOID arg) {
                     len = 0;
                     continue;
                 }
-                if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }
+                EnterCriticalSection(&gLogLock); if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }; LeaveCriticalSection(&gLogLock);
                 char id[64];
                 if (request_id(line, id, sizeof(id))) {
                     char method[80] = "";
@@ -1216,7 +1080,7 @@ static DWORD WINAPI upstream(LPVOID arg) {
     }
     if (len > 0 && !overflow) {
         line[len] = 0;
-        if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }
+        EnterCriticalSection(&gLogLock); if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }; LeaveCriticalSection(&gLogLock);
         char id[64];
         if (request_id(line, id, sizeof(id))) {
             char method[80] = "";
@@ -1386,7 +1250,7 @@ static void handle_child_line(char *line) {
                      "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32002,\"message\":\"Resource not found\",\"data\":{\"sessionId\":\"%s\"}}}",
                      gRecOrcaId, gRecSid);
             out_line(err);
-            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", err); fflush(gLogOut); }
+            EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", err); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
             note("RECOVER reload failed; forwarded sessionNotFound");
             recover_reset();
             return;
@@ -1431,7 +1295,7 @@ static void handle_child_line(char *line) {
         char reply[128];
         snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
         out_line(reply);
-        if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+        EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
         note("CLI has no session/delete; shim answered {}");
         return;
     }
@@ -1449,7 +1313,7 @@ static void handle_child_line(char *line) {
             else
                 snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
             out_line(reply);
-            if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }
+            EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
             note("CLI rejected the model (Unknown model), kept the current one");
             return;
         }
@@ -1509,7 +1373,7 @@ static void handle_child_line(char *line) {
                          "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":%s}}}",
                          gSessionId, gConfigOptions);
                 out_line(update);
-                if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", update); fflush(gLogOut); }
+                EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", update); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
             }
         }
         return;
@@ -1532,7 +1396,7 @@ static void handle_child_line(char *line) {
                          "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"%s\"}}}",
                          rid, opt);
                 enqueue_line(reply);
-                if (gLogOut) { fprintf(gLogOut, "[shim auto-allowed] %s\n", reply); fflush(gLogOut); }
+                EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim auto-allowed] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
                 note("WATCHDOG auto-allowed permission request");
                 return;
             }
@@ -1545,7 +1409,7 @@ static void handle_child_line(char *line) {
     if (gSessionId[0] == 0) json_string(line, "sessionId", gSessionId, sizeof(gSessionId));
     ensure_auto_available(line);
     rewrite_mode(line);
-    if (gLogOut) { fprintf(gLogOut, "%s\n", line); fflush(gLogOut); }
+    EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "%s\n", line); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
     out_line(line);
 }
 
@@ -1606,6 +1470,7 @@ static DWORD WINAPI watchdog(LPVOID arg) {
     for (;;) {
         Sleep(500);
         if (InterlockedCompareExchange(&gExit, 1, 1) == 1) return 0;
+        cap_full_logs();
 
         HANDLE proc;
         EnterCriticalSection(&gStateLock); proc = gChildProc; LeaveCriticalSection(&gStateLock);
@@ -1762,16 +1627,23 @@ static void load_watchdog_config(void) {
 
 int main(int argc, char **argv) {
     InitializeCriticalSection(&gOutLock);
+    InitializeCriticalSection(&gLogLock);
     InitializeCriticalSection(&gStateLock);
     init_log_dir();
     init_effort_file();
     note(GetCommandLineA());
-    if (gLogDir[0] != 0) {
-        wchar_t inPath[MAX_PATH], outPath[MAX_PATH];
-        join_path_w(inPath, MAX_PATH, gLogDir, L"acp-in.log");
-        join_path_w(outPath, MAX_PATH, gLogDir, L"acp-out.log");
-        gLogIn = _wfopen(inPath, L"ab");
-        gLogOut = _wfopen(outPath, L"ab");
+    /* Full chat-traffic logging is opt-in and capped; default off (policy). */
+    {
+        const char *fl = getenv("DOUBAO_ACP_LOG_FULL");
+        gFullLog = (fl && strcmp(fl, "1") == 0) ? 1 : 0;
+    }
+    if (gFullLog && gLogDir[0] != 0) {
+        join_path_w(gInPath, MAX_PATH * 2, gLogDir, L"acp-in.log");
+        join_path_w(gOutPath, MAX_PATH * 2, gLogDir, L"acp-out.log");
+        rotate_if_big(gInPath, LOG_CAP_BYTES);
+        rotate_if_big(gOutPath, LOG_CAP_BYTES);
+        gLogIn = _wfopen(gInPath, L"ab");
+        gLogOut = _wfopen(gOutPath, L"ab");
     }
 
     if (has_flag(argc, argv, "--version") || has_flag(argc, argv, "-v")) {
@@ -1792,7 +1664,6 @@ int main(int argc, char **argv) {
     }
 
     gQEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-    ensure_clean_service();
     if (!spawn_child(0)) {
         note("WATCHDOG first spawn failed");
         return 127;

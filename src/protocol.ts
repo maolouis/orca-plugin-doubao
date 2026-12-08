@@ -34,7 +34,7 @@ export type DoubaoStatus = {
   }
 }
 
-export type DoubaoAction = { ok: boolean; steps: string[] }
+export type DoubaoAction = { ok: boolean; steps: string[]; data?: Record<string, unknown> }
 
 export type DoubaoUsage = {
   checkedAt: number

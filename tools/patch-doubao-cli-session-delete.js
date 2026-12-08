@@ -34,5 +34,12 @@ const capTo = 'sessionCapabilities:{list:{},delete:{}}';
 if (t.includes(capFrom)) t = t.replace(capFrom, capTo);
 else if (!t.includes('sessionCapabilities:{list:{},delete:{}}')) { console.error('capability anchor not found'); process.exit(1); }
 
+/* Explicit, user-initiated opt-in. Always keep a pristine backup first so the
+ * change is reversible (tools/restore-doubao-cli.js). The shim never runs this
+ * automatically and never kills doubao services. */
+const backup = file + '.before-session-delete';
+if (!fs.existsSync(backup)) fs.writeFileSync(backup, orig);
 fs.writeFileSync(file, t);
 console.log('patched OK: +' + (t.length - orig.length) + ' chars -> ' + file);
+console.log('backup kept at: ' + backup);
+console.log('revert with:    node tools/restore-doubao-cli.js "' + file + '"');

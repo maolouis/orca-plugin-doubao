@@ -1,9 +1,11 @@
-// Doubao ACP Bridge worker: diagnose, install/repair, rollback.
-// Runs in Orca's trusted-worker (a plain Node process), so it can read files,
-// run doubao.exe and edit Orca's own settings row through node:sqlite.
+// Doubao ACP Bridge worker: diagnose, install/repair, rollback, deactivate.
+// Runs in Orca's trusted-worker (a plain Node process). It manages only files
+// the plugin owns; Orca's profile-state.db is opened READ-ONLY for status, and
+// the agentCmdOverrides.kimi wiring is applied by the person in Orca's Settings
+// UI (directory policy forbids plugins writing Orca's private databases).
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { DoubaoAction, DoubaoStatus, DoubaoUsage } from './protocol'
-import { existsSync, readFileSync, statSync, mkdirSync, copyFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, mkdirSync, copyFileSync, readdirSync, renameSync, writeFileSync, rmSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -47,6 +49,8 @@ const TOKEN_NOTE =
 let api: OrcaWorkerApi | null = null
 let statusCache: { at: number; status: DoubaoStatus } | null = null
 let usageCache: { at: number; usage: DoubaoUsage } | null = null
+/** Timers/handles to release when Orca unloads the worker (deactivate). */
+const disposers: Array<() => void> = []
 
 function tail(path: string, lines: number): string[] {
   try {
@@ -502,15 +506,60 @@ async function pushUsageStatus(force = false): Promise<DoubaoUsage> {
   return usage
 }
 
-function backupDb(): string {
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-  const dir = join(BACKUP_ROOT, `backup-${stamp}`)
-  mkdirSync(dir, { recursive: true })
-  for (const suffix of ['', '-wal', '-shm']) {
-    const src = `${DB}${suffix}`
-    if (existsSync(src)) copyFileSync(src, join(dir, `profile-state.db${suffix}`))
+/** Directory policy: plugins must not write Orca's private profile-state.db.
+ *  The bridge override is therefore applied by the person in Orca's own
+ *  Settings UI; we only ever READ the db (read-only) to report status. */
+function overrideSnippet(shimExe: string): Record<string, unknown> {
+  return {
+    manualStep: 'Orca 设置 → Agent 命令覆盖（agentCmdOverrides）→ kimi',
+    agentCmdOverrides: { kimi: shimExe },
+    note: '插件不再代写 Orca 私有数据库；请在 Orca 设置界面把 kimi 槽位指到上面的 shim 路径。'
   }
-  return dir
+}
+
+/** Remove every artifact this plugin owns, and revert any opt-in CLI patch.
+ *  Never touches Orca's databases. Safe to call from restore/deactivate. */
+function cleanupPluginArtifacts(): string[] {
+  const removed: string[] = []
+  const shimDir = DEFAULT_SHIM_DIR
+  // shim binary + rotated/locked siblings
+  try {
+    for (const name of readdirSync(shimDir)) {
+      if (name === SHIM_NAME || name.startsWith(`${SHIM_NAME}.old-`) || name.startsWith(`${SHIM_NAME}.running-`)) {
+        const p = join(shimDir, name)
+        try {
+          rmSync(p, { force: true })
+          removed.push(p)
+        } catch {
+          // in use: park it so a later deactivate can finish the job
+          try {
+            renameSync(p, join(shimDir, `${SHIM_NAME}.running-${Date.now()}`))
+            removed.push(`${p} (parked)`)
+          } catch { /* leave locked file */ }
+        }
+      }
+    }
+  } catch { /* dir absent */ }
+  // logs, effort, cookie, db-backup dir
+  for (const p of [join(shimDir, 'logs'), join(dirname(shimDir), EFFORT_NAME), USAGE_COOKIE, BACKUP_ROOT]) {
+    try {
+      if (existsSync(p)) {
+        rmSync(p, { recursive: true, force: true })
+        removed.push(p)
+      }
+    } catch { /* best effort */ }
+  }
+  // revert an opt-in session/delete patch of the vendor CLI, if we made one
+  const cliJs = join(LOCALAPPDATA, 'doubao_cli', 'app', 'current', 'resources', 'js_app', 'entry-cli-router', 'main.js')
+  const bak = `${cliJs}.before-session-delete`
+  try {
+    if (existsSync(bak)) {
+      copyFileSync(bak, cliJs)
+      rmSync(bak, { force: true })
+      removed.push(`${cliJs} (restored from backup)`)
+    }
+  } catch { /* best effort */ }
+  return removed
 }
 
 /** Orca's catalog forbids binaries in the tagged tree; fetch the pinned release asset instead. */
@@ -551,7 +600,6 @@ async function installShim(asset: string | null, dest: string): Promise<string[]
 
 async function patchOverride(next: string | null): Promise<DoubaoAction> {
   const steps: string[] = []
-  if (!existsSync(DB)) return { ok: false, steps: ['未找到 Orca 的 profile-state.db；请先打开一次 Orca'] }
   const dir = pluginDir()
   const asset = join(dir, SHIM_ASSET)
   const bundled = existsSync(asset)
@@ -572,41 +620,16 @@ async function patchOverride(next: string | null): Promise<DoubaoAction> {
     }
   }
 
-  const backup = backupDb()
-  steps.push(`已备份 Orca 设置：${backup}`)
-
-  const { DatabaseSync } = await import('node:sqlite')
-  const db = new DatabaseSync(DB)
-  try {
-    const row = db.prepare("select payload, revision from profile_state_documents where domain='settings'").get() as
-      | { payload: string; revision: number }
-      | undefined
-    if (!row) return { ok: false, steps: [...steps, 'Orca 设置记录缺失'] }
-    const settings = JSON.parse(row.payload) as { agentCmdOverrides?: Record<string, string> }
-    const overrides = { ...(settings.agentCmdOverrides ?? {}) }
-    if (next === null) delete overrides.kimi
-    else overrides.kimi = next
-    settings.agentCmdOverrides = overrides
-    const payload = JSON.stringify(settings)
-    const hash = createHash('sha256').update(payload).digest('hex')
-    // Orca keeps a global profile revision in profile_state_meta and refuses the whole
-    // profile when a document revision is ahead of it. Bump both together.
-    const maxDoc = db.prepare('select max(revision) as m from profile_state_documents').get() as { m: number | null }
-    const meta = db.prepare("select value from profile_state_meta where key='revision'").get() as { value: string } | undefined
-    const nextRev = Math.max(Number(maxDoc?.m ?? 0), Number(meta?.value ?? 0), row.revision) + 1
-    db.prepare("update profile_state_documents set payload=?, content_hash=?, revision=?, updated_at=? where domain='settings'").run(
-      payload,
-      hash,
-      nextRev,
-      Date.now()
-    )
-    db.prepare("update profile_state_meta set value=? where key='revision'").run(String(nextRev))
-    steps.push(next === null ? '已移除 agentCmdOverrides.kimi；重启 Orca 即恢复原版 Kimi CLI' : `agentCmdOverrides.kimi 已指向 ${next}`)
-    steps.push('重启 Orca 后生效：完全退出 Orca，再重新打开')
-    return { ok: true, steps }
-  } finally {
-    db.close()
+  // Directory policy: never write Orca's private profile-state.db.
+  if (next === null) {
+    const removed = cleanupPluginArtifacts()
+    steps.push(`已清理插件产物 ${removed.length} 项（shim/日志/cookie/effort/备份），并还原曾被显式补丁的 CLI main.js`)
+    steps.push('请在 Orca 设置 → Agent 命令覆盖 中删除 kimi 槽位，重启 Orca 即恢复原版 Kimi CLI')
+    return { ok: true, steps, data: { removed } }
   }
+  steps.push(`shim 已安装：${next}`)
+  steps.push('请在 Orca 设置 → Agent 命令覆盖（agentCmdOverrides）把 kimi 指向上述路径，然后完全退出并重开 Orca')
+  return { ok: true, steps, data: overrideSnippet(next) }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -669,9 +692,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   for (const delay of [1500, 8000, 30000]) {
     const timer = setTimeout(() => void pushUsageStatus(false).catch(() => undefined), delay)
     timer.unref?.()
+    disposers.push(() => clearTimeout(timer))
   }
   const usageTimer = setInterval(() => void pushUsageStatus(false).catch(() => undefined), 10 * 60 * 1000)
   usageTimer.unref?.()
+  disposers.push(() => clearInterval(usageTimer))
 
   orca.panels.handle('doubao.install', async () => {
     const result = await patchOverride(join(await shimDir(), SHIM_NAME))
@@ -695,4 +720,25 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('doubao.logs', async ({ lines } = { lines: 30 }) => ({
     text: tail(join(await shimDir(), 'logs', 'shim.log'), Math.max(1, Math.min(lines ?? 30, 200))).join('\n')
   }))
+}
+
+/** Orca calls this when the plugin is disabled/uninstalled. Release timers and
+ *  remove every artifact the plugin owns (shim, rotated copies, logs, cookie,
+ *  effort file, backups) and revert any opt-in CLI patch. Never writes Orca's db. */
+export function deactivate(): void {
+  for (const dispose of disposers.splice(0)) {
+    try {
+      dispose()
+    } catch {
+      // best effort
+    }
+  }
+  try {
+    cleanupPluginArtifacts()
+  } catch {
+    // best effort
+  }
+  api = null
+  statusCache = null
+  usageCache = null
 }
