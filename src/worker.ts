@@ -135,6 +135,7 @@ const loginTimers = new Set<ReturnType<typeof setTimeout>>()
 let loginRunId = 0
 let loginSequence = 0
 let lastPublishedQrName: string | null = null
+let lastQrIssuedAt: number | null = null
 let authStatusInFlight: Promise<DoubaoStatus['auth']> | null = null
 let authVerifyInFlight: Promise<DoubaoStatus['auth']> | null = null
 
@@ -1554,6 +1555,7 @@ function loginQrAssets(): string[] {
 
 function clearLoginQr(): void {
   lastPublishedQrName = null
+  lastQrIssuedAt = null
   try {
     for (const name of readdirSync(loginQrDir())) {
       if (name.startsWith(LOGIN_QR_PREFIX) && name.toLowerCase().endsWith('.png')) {
@@ -1592,7 +1594,12 @@ function persistLoginState(next: DoubaoLoginState): void {
     const path = loginStateFile()
     mkdirSync(dirname(path), { recursive: true })
     const tmp = `${path}.tmp-${process.pid}`
-    writeFileSync(tmp, `${JSON.stringify({ ...next, afterSwitch: switchInProgress || lastFlowAfterSwitch })}\n`, 'utf8')
+    writeFileSync(tmp, `${JSON.stringify({
+      ...next,
+      afterSwitch: switchInProgress || lastFlowAfterSwitch,
+      switchSourceUserId: switchSourceUserId && next.state !== 'signed-in' ? switchSourceUserId : null,
+      qrIssuedAt: next.state === 'qr' ? (lastQrIssuedAt ?? next.startedAt ?? Date.now()) : null
+    })}\n`, 'utf8')
     renameSync(tmp, path)
   } catch { /* persistence is best effort */ }
 }
@@ -1604,49 +1611,73 @@ function publishLogin(next: DoubaoLoginState): DoubaoLoginState {
   return next
 }
 
+function restoredQrMaxAgeMs(): number {
+  return envMs('DOUBAO_ACP_LOGIN_RESTORE_QR_MS', 150000, 5000)
+}
+
+function isSafeQrAssetRef(value: unknown): value is string {
+  if (typeof value !== 'string' || !value.startsWith('assets/')) return false
+  const name = value.slice('assets/'.length)
+  return Boolean(name && name.startsWith(LOGIN_QR_PREFIX) && name.toLowerCase().endsWith('.png') && !name.includes('/') && !name.includes('\\') && name !== '.' && name !== '..')
+}
+
 /** Restore login state after a panel/worker reload so a live QR never flashes
- * back to an empty "尚未开始登录" view. Stale or orphaned states are resolved. */
+ * back to an empty "尚未开始登录" view or disappears. Stale states are resolved. */
 function restorePersistedLoginState(): DoubaoLoginState {
   try {
     const path = loginStateFile()
     if (!existsSync(path)) return loginState
-    const saved = JSON.parse(readFileSync(path, 'utf8')) as DoubaoLoginState
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as (DoubaoLoginState & { afterSwitch?: boolean; switchSourceUserId?: string | null; qrIssuedAt?: number | null }) | null
     if (!saved || typeof saved.state !== 'string') return loginState
     const startedAt = typeof saved.startedAt === 'number' ? saved.startedAt : Date.now()
     const age = Math.max(0, Date.now() - startedAt)
+    lastFlowAfterSwitch = Boolean(saved.afterSwitch)
+    switchSourceUserId = typeof saved.switchSourceUserId === 'string' && saved.switchSourceUserId ? saved.switchSourceUserId : null
     if (saved.state === 'qr' && saved.qrAsset) {
-      const qrFile = join(pluginDir(), saved.qrAsset)
-      const maxQrAgeMs = envMs('DOUBAO_ACP_LOGIN_RESTORE_QR_MS', 180000, 1000)
-      if (age < maxQrAgeMs && existsSync(qrFile)) {
-        // A `doubao login` child spawned before the worker reload may still be
-        // waiting for the phone confirmation. Keep its QR visible; the 5s
-        // identity monitor marks it signed-in once the scan lands.
-        loginState = {
-          ...saved,
-          message: '二维码已保留，请用豆包 App 扫码并在手机上确认（若长时间无响应可点“刷新二维码”换新码）。',
+      const qrIssuedAt = typeof saved.qrIssuedAt === 'number' && Number.isFinite(saved.qrIssuedAt) ? saved.qrIssuedAt : startedAt
+      const qrFile = isSafeQrAssetRef(saved.qrAsset) ? join(pluginDir(), saved.qrAsset) : ''
+      if (qrFile && Date.now() - qrIssuedAt < restoredQrMaxAgeMs() && existsSync(qrFile)) {
+        // The QR PNG survives reload because deactivate never deletes it or kills
+        // the login child. Restore it as an active QR; this worker has no child
+        // handle, so leave switchInProgress false and let the 5 s identity probe
+        // settle sign-in (or expire once qrIssuedAt ages out).
+        lastQrIssuedAt = qrIssuedAt
+        switchInProgress = false
+        return publishLogin({
+          state: 'qr',
+          message: lastFlowAfterSwitch
+            ? '【换号登录】二维码已保留，仍在有效期内，可直接扫码并在手机上确认；扫码成功后会自动确认换号并刷新模型与额度。'
+            : '二维码已保留，仍在有效期内，请用豆包 App 扫码并在手机上确认登录，结果会自动确认。',
+          qrAsset: saved.qrAsset,
           startedAt
-        }
-        return loginState
+        })
       }
-      clearLoginQr()
-      lastFlowAfterSwitch = Boolean((saved as DoubaoLoginState & { afterSwitch?: boolean }).afterSwitch)
+      // Never restore a dead/expired QR image. Keep lastFlowAfterSwitch so the
+      // panel's "刷新二维码" button continues the switch flow instead of degrading.
+      switchInProgress = false
       return publishLogin({
         state: 'expired',
-        message: '上次登录二维码已因后台重启而失效（后台重启会中断旧扫码进程）。请直接点击“刷新二维码”获取新二维码，无需重复点“引导换号”。',
+        message: lastFlowAfterSwitch
+          ? '上次换号二维码已过期。请直接点击“刷新二维码”，会自动继续换号流程获取新二维码（无需重新走退出步骤）。'
+          : '上次登录二维码已过期，请直接点击“刷新二维码”获取新二维码。',
         qrAsset: null,
         startedAt
       })
     }
     if (saved.state === 'starting') {
+      switchInProgress = false
       return publishLogin({
         state: 'idle',
-        message: '上次登录准备因后台重启中断，请点击“登录 CLI”或“引导换号”重新开始（未退出当前账号）。',
+        message: lastFlowAfterSwitch
+          ? '上次换号准备因后台重启中断。可点击“刷新二维码”继续换号流程，或重新点击“引导换号”。'
+          : '上次登录准备因后台重启中断，请点击“登录 CLI”或“引导换号”重新开始（未退出当前账号）。',
         qrAsset: null,
         startedAt: null
       })
     }
+    switchInProgress = false
     if (age < 10 * 60 * 1000) {
-      loginState = saved
+      loginState = { state: saved.state, message: saved.message, qrAsset: null, startedAt }
     }
   } catch { /* keep default idle */ }
   return loginState
@@ -1696,6 +1727,7 @@ function publishQr(source: string): string {
     }
   }
   lastPublishedQrName = fileName
+  lastQrIssuedAt = Date.now()
   return `assets/${fileName}`
 }
 
@@ -2022,6 +2054,7 @@ async function ensureLoggedOutForSwitch(
     await doLogout()
   } else {
     let pre = await readAuth(false)
+    if (!switchSourceUserId && pre.userId) switchSourceUserId = pre.userId
     if (runId !== loginRunId) return { ok: false, cancelled: true, detail: 'cancelled' }
     if (pre.state === 'failed') {
       // Double-check after a short grace window so a brief transient logged-out
@@ -2323,13 +2356,37 @@ async function switchAccount(): Promise<DoubaoLoginState> {
 }
 
 async function checkActiveIdentity(): Promise<void> {
-  if (identityMonitorBusy || loginActive()) return
+  if (identityMonitorBusy) return
+  // A QR on screen whose login child is not owned by this worker instance (e.g.
+  // restored after a plugin-host reload) is monitored via auth identity polling.
+  const orphanQr = loginState.state === 'qr' && !loginProcess
+  if (!orphanQr && loginActive()) return
   identityMonitorBusy = true
   try {
+    if (orphanQr) {
+      const issuedAt = lastQrIssuedAt ?? loginState.startedAt ?? Date.now()
+      if (Date.now() - issuedAt > restoredQrMaxAgeMs()) {
+        switchInProgress = false
+        const wasSwitch = lastFlowAfterSwitch
+        publishLogin({
+          state: 'expired',
+          message: wasSwitch
+            ? '当前换号二维码已超时失效。点击“刷新二维码”会自动继续换号流程获取新二维码。'
+            : '当前登录二维码已超时失效，请点击“刷新二维码”获取新二维码。',
+          qrAsset: null,
+          startedAt: loginState.startedAt
+        })
+        clearLoginQr()
+        return
+      }
+    }
     const probe = await currentActiveAuth(false)
-    // A QR restored after a worker reload has no loginProcess in this worker;
-    // once the phone scan lands in the shared service, settle to signed-in here.
-    if (loginState.state === 'qr' && !loginProcess && probe.auth.state === 'ok' && probe.observation.verifiedUserId) {
+    if (orphanQr && probe.auth.state === 'ok' && probe.observation.verifiedUserId) {
+      // An orphan switch QR must never settle on the OLD account bouncing back
+      // into signed-in: that is the preserved-session case, not a switch.
+      if (lastFlowAfterSwitch && switchSourceUserId && probe.auth.userId === switchSourceUserId) {
+        return
+      }
       await finishLoginSuccess(loginRunId, false)
       return
     }
@@ -2512,14 +2569,16 @@ export async function deactivate(): Promise<void> {
     // best effort
   }
   loginRunId++
+  // Do NOT clear switchInProgress / lastFlowAfterSwitch state before persisting,
+  // and NEVER kill the in-flight `doubao login` child or delete its QR PNG on
+  // unload. Orca's dev watcher reloads the plugin host the moment `publishQr`
+  // writes a PNG into `pluginDir()/assets/`; killing the child and deleting the
+  // PNG here made every fresh QR flash once and vanish (v0.4.4 field report).
+  // The surviving child + QR asset are picked up by restorePersistedLoginState()
+  // in the next worker instance and settled by the 5 s identity probe.
   switchInProgress = false
   clearLoginTimers()
   if (loginTimer) { clearTimeout(loginTimer); loginTimer = null }
-  if (loginProcess && loginProcess.exitCode === null) {
-    try { loginProcess.kill() } catch { /* only our own login child */ }
-  }
-  loginProcess = null
-  clearLoginQr()
   api = null
   usageGeneration++
   usagePresentationTicket++

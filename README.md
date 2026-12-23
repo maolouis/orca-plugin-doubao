@@ -270,6 +270,25 @@ The tagged plugin source contains no binary or archive. CI builds and tests the
 Windows and macOS shims separately; the manual release workflow publishes both
 assets only after both jobs and their SHA-256 checks pass.
 
+## v0.4.5
+
+- Fix QR flashing twice then disappearing on development (`plugin dev`) plugins:
+  Orca's dev watcher reloads the plugin host whenever a file changes in the
+  plugin folder, and `publishQr` writes the QR PNG into `pluginDir()/assets/`.
+  On reload `deactivate()` used to kill the `login` child and delete the PNG, so
+  the new worker's `restorePersistedLoginState()` found no PNG and replaced `qr`
+  with `expired` within ~1 second. `deactivate()` now only releases timers and
+  subscriptions — it never kills an in-flight `login` child or deletes its QR PNG.
+- Survive worker/plugin-host reloads with a live QR: persist `qrIssuedAt` (the
+  actual QR issue timestamp, separate from flow `startedAt` so a long `logout`
+  cold-start never eats the QR lifetime) and `switchSourceUserId`. A restored
+  `qr` with an intact PNG stays `qr` and is settled by the 5 s identity probe
+  once the phone scan completes; an old-account bounce-back (`userId` still equal
+  to the pre-switch source) never settles a switch QR as success. Only a real
+  cross-account login triggers post-switch session fencing and model/usage refresh.
+  Expired restored QRs fall back to `expired` while keeping switch context so
+  "刷新二维码" resumes the switch flow rather than a plain login.
+
 ## v0.4.4
 
 - Fix guided account switch refreshing the panel/chat immediately on click
