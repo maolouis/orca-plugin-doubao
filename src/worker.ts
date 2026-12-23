@@ -35,11 +35,11 @@ const SHIM_ASSET = join('assets', SHIM_NAME)
 type ShimRelease = { url: string; sha256: string }
 const SHIM_RELEASES: Record<string, ShimRelease | undefined> = {
   'win32-x64': {
-    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.3/doubao-acp-shim.exe',
-    sha256: 'c3c1c5e1642e40cd230dbf50217046b87da1486e778c17e534303566b14f18e8'
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.4/doubao-acp-shim.exe',
+    sha256: '5e336d351f65c5f826284359239ba6be265ca3d01c322336321cc31c08a70b64'
   },
   'darwin-arm64': {
-    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.3/doubao-acp-shim',
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.4/doubao-acp-shim',
     sha256: '533b6069869333fb6ff91961d738c21169f0734645ad9402b5ff9f760dbc953e'
   }
 }
