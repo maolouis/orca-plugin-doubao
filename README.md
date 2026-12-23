@@ -182,11 +182,14 @@ and any in-flight response from before a switch is discarded.
 
 After switching to a different CLI account, the old web authorization naturally
 belongs to the previous account and is refused rather than replayed across
-accounts. To bind web quota for the current account, open **更新额度授权 Cookie**
-in the panel, sign in to `doubao.com` in a browser under the same user ID as the
-CLI, paste the cookie (a `Cookie: ...` header line is accepted), and click save.
-The plugin checks `user_id` with the official endpoint first and writes the
-plugin-owned file only on a match.
+accounts. **You never need to paste or verify a Cookie to check quota.** The
+usage card leads with **在官方页面查看额度（免 Cookie）**, which opens the official
+page directly so you can read the current account's quota in your already
+signed-in browser or client (verify the page account matches the CLI user ID).
+In-panel numeric quota sync via Cookie is strictly optional and tucked inside
+the collapsed **可选：面板内自动显示额度** section; nothing pops it open or nags
+you after an account switch. The plugin checks `user_id` with the official
+endpoint first and writes the plugin-owned file only on a match.
 
 Verified cookies that you explicitly saved are also archived per `user_id`
 under plugin-owned `usage-accounts/<userId>.json` (mode 0600, removed by cleanup).
@@ -269,6 +272,45 @@ the plugin-owned shim directory shown by the panel, not to plugin content.
 The tagged plugin source contains no binary or archive. CI builds and tests the
 Windows and macOS shims separately; the manual release workflow publishes both
 assets only after both jobs and their SHA-256 checks pass.
+
+## v0.4.6
+
+- Fix **"QR stable but scanning never logs in, keeps requesting / stuck"** (Item #199
+  on v0.4.5): official CLI 2.38.x logs `[Login] QR flow failed, phase=10 qr_error=1
+  net_error=0 http_status=403 passport_error=0` when passport rejects QR polling after
+  logout (a temporary risk-control / cooldown window), and exits with
+  `身份验证服务出错，请稍后重试` / `无法连接身份验证服务，请检查网络后重试`. The old
+  `loginTransientOutput` matched `身份验证服务` / `稍后重试` / generic `超时` and
+  `runLoginFlow` retried non-expired transient errors for up to **420 seconds** with
+  no attempt cap, clearing the QR and spinning "正在自动重试获取二维码" the whole time.
+- Split retry budgets strictly: genuine QR expiry/scan timeout keeps bounded
+  auto-replacement (default 3); local service warm-up / IPC / session-lock conflicts
+  (`conflict` exit 7, `登录会话正被其他...`, shared-service connect errors) retry at
+  most 6 times within a 90 s sub-budget; **passport/service rejections** (`身份验证服务`,
+  `登录服务暂时不可用`, `稍后重试`, HTTP 403) get **at most 1 polite retry**, then stop
+  immediately in `failed` with the real CLI error tail and clear guidance (never
+  `starting` forever, never clear-and-loop on a live scan). Cancellable backoff wakes
+  within 150 ms of cancel/refresh.
+- Stop orphan login processes and button lock-ups: Windows `killLoginChild` escalates
+  to `taskkill /T /F` after 700 ms so cancelling never leaves a hidden `login` polling
+  passport; panel `loginAction` and `switchAccount` have explicit `timeoutMs` plus a
+  hard ceiling timer that always releases `busy`; **取消登录** stays clickable while
+  other requests are in flight; manual QR refresh appears after 12 s instead of 30 s.
+- Cookie-free quota by default: the usage card no longer pushes Cookie binding
+  or long cross-account Cookie warnings. **在官方页面查看额度（免 Cookie）** opens
+  the official page directly, previously verified per-account bindings still
+  restore silently when switching back, and manual Cookie sync moves to the
+  collapsed **可选：面板内自动显示额度** section. Cross-account numbers remain
+  strictly refused (`state: unavailable`) to prevent cross-account leakage.
+- Add **在终端登录** (`doubao.login.terminal`): opens official `doubao login --qr=full`
+  in a real system terminal window so the character QR renders directly in the
+  terminal, CLI errors are visible verbatim, and Ctrl+C triggers the official
+  graceful-cancel hook. It does **not** claim to bypass passport 403 (same
+  official endpoint), and polls verified `auth status` every 3 s (bounded to
+  3 minutes, cancellable) to settle via `finishLoginSuccess` with model refresh
+  and post-switch session fencing only on a confirmed cross-account login. Also
+  log each login attempt's exit code, duration and sanitized CLI tail to plugin
+  logs for field diagnosis.
 
 ## v0.4.5
 

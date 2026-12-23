@@ -119,6 +119,8 @@ declare module 'orca' {
     'doubao.login.cancel': { output: DoubaoLoginState }
     /** Cancel an active QR and start a fresh official login flow. */
     'doubao.login.refresh': { output: DoubaoLoginState }
+    /** Open official `doubao login --qr=full` in a real terminal window and auto-detect sign-in. */
+    'doubao.login.terminal': { output: DoubaoLoginState }
     /** After explicit UI confirmation, use official logout then show a fresh login QR. */
     'doubao.account.switch': { input: { confirmed: true }; output: DoubaoLoginState }
   }

@@ -225,6 +225,20 @@ int main(int argc, char **argv) {
             fflush(stdout);
             return 0;
         }
+        if (scenario && strcmp(scenario, "passport_403_always") == 0) {
+            fputs("\346\255\243\345\234\250\350\216\267\345\217\226\347\231\273\345\275\225\344\272\214\347\273\264\347\240\201\056\056\056\012", stdout);
+            fflush(stdout);
+            fprintf(stderr, "\350\272\253\344\273\275\351\252\214\350\257\201\346\234\215\345\212\241\345\207\272\351\224\231\357\274\214\350\257\267\347\250\215\345\220\216\351\207\215\350\257\225\012");
+            fflush(stderr);
+            return 1; /* real CLI login/main.cc QR flow phase=10 HTTP 403 non-zero exit */
+        }
+        if (scenario && strcmp(scenario, "passport_403_once") == 0 && scAttempt == 1) {
+            fputs("\346\255\243\345\234\250\350\216\267\345\217\226\347\231\273\345\275\225\344\272\214\347\273\264\347\240\201\056\056\056\012", stdout);
+            fflush(stdout);
+            fprintf(stderr, "\350\272\253\344\273\275\351\252\214\350\257\201\346\234\215\345\212\241\345\207\272\351\224\231\357\274\214\350\257\267\347\250\215\345\220\216\351\207\215\350\257\225\012");
+            fflush(stderr);
+            return 1;
+        }
         if (scenario && strcmp(scenario, "real_lock") == 0) {
             int need = getenv("FAKE_LOGIN_SCENARIO_COUNT") ? atoi(getenv("FAKE_LOGIN_SCENARIO_COUNT")) : 3;
             if (scAttempt <= need) {
