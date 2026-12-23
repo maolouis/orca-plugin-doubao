@@ -61,26 +61,35 @@ deleted after success, cancellation, expiry, or worker shutdown. Before the
 PNG exists on disk the worker retries reading it instead of killing the CLI.
 
 The official `login` flow depends on the shared Doubao CLI service, which
-`logout` tears down. Because official `login` has no QR during that restart
-window and transiently exits with `conflict` / code 7, the worker retries
-transient pre-QR failures automatically within a bounded budget (~3 minutes),
-honours a scan window matching the official ~60-second QR lifetime, and keeps
-identity (`auth status`) polling paused while login/QR is active so probes do
-not trigger IPC `conflict`. Cancel works immediately even during retry backoff,
-and **Refresh QR** always starts a clean login run.
+`logout` tears down (cold restarts can take ~2 minutes). During that window
+the worker polls `auth status` quietly and confirms logged-out twice before
+spawning `login`, then retries transient pre-QR failures (`conflict` / code 7 /
+service warm-up) automatically within a bounded budget, honours a scan window
+matching the official ~60-second QR lifetime, and keeps identity polling
+paused while login/QR is active so probes do not trigger IPC `conflict`.
+Cancel works immediately even during retry backoff. **Refresh QR** keeps
+switch semantics while a switch is still unfinished (so it never silently
+degrades into re-confirming the old account) and starts a fresh plain login
+otherwise. Login state is persisted locally and kept in a persisted panel
+atom, so a panel remount never flashes back to an empty screen over a QR.
 
 If the CLI is already signed in, **Login CLI** never logs it out on its own;
-official `login` preserves an existing session and reports it without
-short-circuiting `switchAccount`. **Guided account switch** requires a second
-explicit confirmation because the official CLI supports only one active
-account and switching requires a fresh QR login. Its official `logout`
-interrupts running Doubao CLI tasks; the plugin runs `logout` first, then
-changes the non-secret account-generation marker (so Orca does not reconnect
-ACP clients into the service while `logout` tears it down). Every running shim
-watches that marker: on change it exits and stops only the CLI child it
-created. After the new login succeeds, the plugin verifies the account online,
-refreshes `model list`, and refreshes quota. Open a new chat after switching.
-The plugin never reads, stores, or copies login credentials.
+official `login` exits 0 in ~0.16 s with `登录成功，账号已通过验证` and no QR —
+the plugin recognizes this preserved session and reports it accurately
+instead of failing with "未能获取登录二维码". **Guided account switch**
+requires a second explicit confirmation because the official CLI supports
+only one active account and switching requires a fresh QR login. Its official
+`logout` interrupts running Doubao CLI tasks. The plugin runs `logout` and
+verifies logged-out status before requesting a QR (re-running `logout`
+automatically if the background service restores the old session and `login`
+returns the preserved-session message without a QR). Crucially, it does
+**not** change the account-generation marker before the QR is displayed:
+rewriting that marker kills running shims and forces the active chat/panel to
+reload, which used to wipe the flow right after clicking. Only after a new
+login is verified online for a **different** `userId` does the plugin
+asynchronously fence old shims (via that marker), refresh `model list`, and
+refresh quota. Open a new chat after a cross-account switch completes. The
+plugin never reads, stores, or copies login credentials.
 
 ## Models and automatic refresh after account switch
 
@@ -260,6 +269,27 @@ the plugin-owned shim directory shown by the panel, not to plugin content.
 The tagged plugin source contains no binary or archive. CI builds and tests the
 Windows and macOS shims separately; the manual release workflow publishes both
 assets only after both jobs and their SHA-256 checks pass.
+
+## v0.4.4
+
+- Fix guided account switch refreshing the panel/chat immediately on click
+  and never showing a QR: never call `fenceAccountSessions` before QR display
+  (killing running shims dropped the host bridge and reloaded the panel); fence
+  old shims only after a verified cross-account switch (`userId` changed) has
+  completed.
+- Handle real Doubao CLI already-signed-in `login` output (`登录成功，账号已通过
+  验证`, exit 0, no QR): plain **Login CLI** reports the preserved session
+  cleanly instead of "未能获取登录二维码"; guided switch strictly confirms
+  logged-out `auth status` before spawning `login`, and automatically re-runs
+  `logout` when the shared service restores the old session, until a real QR
+  is obtained.
+- Keep switch state and QR stable on screen: switch context is held through
+  QR display and backoff so manual QR refresh never degrades a switch into a
+  plain login or a stale plain-login QR blocks switching; persist `loginState`
+  locally and persist panel `login`/`status` atoms so panel remounts never
+  flash back to an empty initial screen; raise logout confirmation budget to
+  cover ~2-minute shared-service cold restarts; drop the immediate forced
+  online `auth status` probe right after clicking switch.
 
 ## v0.4.3
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import jsQR from 'jsqr'
 import { PNG } from 'pngjs'
@@ -25,7 +25,7 @@ process.env.FAKE_QR_PATH = emitted.replaceAll('\\', '/')
 process.env.DOUBAO_ACP_LOGIN_RETRY_MS = '60'
 process.env.DOUBAO_ACP_LOGIN_QR_TIMEOUT_MS = '3000'
 process.env.DOUBAO_ACP_LOGIN_SCAN_MS = '6000'
-process.env.DOUBAO_ACP_LOGIN_BUDGET_MS = '15000'
+process.env.DOUBAO_ACP_LOGIN_BUDGET_MS = '45000'
 process.env.DOUBAO_ACP_AUTH_TIMEOUT_MS = '5000'
 
 const { testHooks } = await import('../src/worker.ts')
@@ -130,7 +130,7 @@ try {
   process.env.FAKE_LOGIN_MODE = 'wait'
   const switchStart = await testHooks.switchAccount()
   assert.equal(switchStart.state, 'starting')
-  const switchQr = await waitFor(['qr'], 8000)
+  const switchQr = await waitFor(['qr'], 25000)
   assert.equal(switchQr.state, 'qr')
   assert.notEqual(switchQr.qrAsset, delayedQr.qrAsset, 'each QR must use a unique asset path')
   await testHooks.stopLogin('cancelled', 'stale-ok regression done')
@@ -236,7 +236,107 @@ try {
   delete process.env.FAKE_LOGIN_SCENARIO
   delete process.env.FAKE_LOGIN_SCENARIO_FILE
 
-  console.log('login QR format/IO retry, unique assets, transient retry, stale-ok switch, backoff cancel, real-string classification, real-lock retry, skip redundant logout, auto QR expiry refresh, and failure simulations passed')
+  // --- Real CLI 2.38.x behavior: `login` while already signed in prints
+  // `登录成功，账号已通过验证` and exits 0 WITHOUT emitting a QR image. ---
+  const shimDir = process.platform === 'win32' ? join(root, 'doubao-acp', 'bin') : join(root, '.doubao-acp', 'bin')
+  const generationFile = join(shimDir, 'doubao-acp-account-generation.txt')
+  const userFile = join(root, 'fake-user-id.txt')
+  const modelFile = join(root, 'models.json')
+  writeFileSync(modelFile, JSON.stringify({
+    type: 'result', subtype: 'success', is_error: false,
+    result: { type: 'model_list', models: [{ id: 'm-1', name: 'Model One', is_default: true }] }
+  }) + '\n', 'utf8')
+  process.env.FAKE_MODEL_FILE = modelFile
+  process.env.FAKE_AUTH_USER_FILE = userFile
+  process.env.FAKE_AUTH_USER_ID = '111'
+  writeFileSync(userFile, '111', 'utf8')
+  writeFileSync(auth, 'signed-in', 'utf8')
+  process.env.FAKE_REAL_LOGIN_RULE = '1'
+  process.env.FAKE_LOGIN_MODE = 'wait'
+
+  // A) Plain "登录 CLI" while already logged in: preserved session must be
+  // reported accurately (never "未能获取登录二维码"), never logout, keep auth.
+  const plainLogoutCounter = join(root, 'plain-logout-count.txt')
+  rmSync(plainLogoutCounter, { force: true })
+  process.env.FAKE_LOGOUT_COUNT_FILE = plainLogoutCounter
+  await testHooks.startLogin()
+  const preservedPlain = await waitFor(['signed-in', 'failed'], 12000)
+  assert.equal(preservedPlain.state, 'signed-in', `plain login on signed-in account should keep session: ${preservedPlain.message}`)
+  assert.match(preservedPlain.message, /已是登录状态|保留现有会话|未重复扫码/)
+  assert.ok(!/未能获取登录二维码/.test(preservedPlain.message), `must not report missing QR for preserved session: ${preservedPlain.message}`)
+  assert.equal(existsSync(plainLogoutCounter), false, 'plain login must never logout an active account')
+  assert.ok(existsSync(auth), 'account session remains intact after plain login preserved')
+
+  // B) Switch account when the background service restores the old session:
+  // first login attempt returns 登录成功 without QR -> worker must automatically
+  // re-run logout, confirm logged-out, and get a real QR (never return old account).
+  rmSync(plainLogoutCounter, { force: true })
+  const restoreScenarioCounter = join(root, 'restore-scenario-counter.txt')
+  rmSync(restoreScenarioCounter, { force: true })
+  rmSync(generationFile, { force: true })
+  process.env.FAKE_LOGIN_SCENARIO = 'restore_session_once'
+  process.env.FAKE_LOGIN_SCENARIO_FILE = restoreScenarioCounter
+  process.env.FAKE_OLD_USER_ID = '111'
+  await testHooks.checkActiveIdentity() // sets lastAuthUserId = '111'
+  await testHooks.switchAccount()
+  const restoredQr = await waitFor(['qr', 'failed'], 25000)
+  assert.equal(restoredQr.state, 'qr', `expected real switch QR after session auto-restore, got ${restoredQr.state}: ${restoredQr.message}`)
+  assert.ok(restoredQr.message.includes('换号登录'), `switch QR should be labeled as switch login: ${restoredQr.message}`)
+  assert.ok(restoredQr.qrAsset && existsSync(resolve(restoredQr.qrAsset)), 'switch QR png exists on disk')
+  const switchPng = PNG.sync.read(readFileSync(resolve(restoredQr.qrAsset)))
+  assert.equal(jsQR(new Uint8ClampedArray(switchPng.data), switchPng.width, switchPng.height)?.data, 'doubao-login-test')
+  assert.ok(Number(readFileSync(plainLogoutCounter, 'utf8').trim()) >= 2, 'session auto-restore must trigger at least one extra automatic logout')
+  assert.ok(!existsSync(auth), 'account must be logged out when switch QR is shown (not bounced back to old account)')
+  assert.ok(!existsSync(generationFile), 'MUST NOT fence sessions (kill chat bridge / refresh panel) before switch completes')
+
+  // C) Clicking "手动换新码" during an in-flight switch must keep switch semantics
+  // (not degrade to plain login that reports the restored old account). When the
+  // phone scan then signs into a DIFFERENT account (222), only then may the worker
+  // fence old sessions and refresh the model snapshot for the new account.
+  writeFileSync(auth, 'signed-in', 'utf8')
+  writeFileSync(userFile, '111', 'utf8')
+  process.env.FAKE_LOGIN_MODE = 'success'
+  process.env.FAKE_LOGIN_USER_ID = '222'
+  process.env.FAKE_AUTH_USER_ID = '222'
+  testHooks.startLoginInternal(true)
+  const switchedIn = await waitFor(['signed-in', 'failed'], 20000)
+  assert.equal(switchedIn.state, 'signed-in', `expected switch success for account 222, got ${switchedIn.state}: ${switchedIn.message}`)
+  assert.ok(switchedIn.message.includes('换号成功') && switchedIn.message.includes('222'), `expected cross-account switch message, got: ${switchedIn.message}`)
+  assert.equal(readFileSync(userFile, 'utf8').trim(), '222')
+  // fenceAccountSessions runs fire-and-forget after publishing signed-in
+  const genDeadline = Date.now() + 5000
+  while (!existsSync(generationFile) && Date.now() < genDeadline) {
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  assert.ok(existsSync(generationFile), 'sessions must be fenced AFTER confirmed cross-account switch')
+  const modelSnap = await testHooks.readAccountModelState()
+  assert.ok(modelSnap && modelSnap.userId === '222', `model snapshot must be refreshed for new account 222: ${JSON.stringify(modelSnap)}`)
+
+  delete process.env.FAKE_LOGIN_SCENARIO
+  delete process.env.FAKE_LOGIN_SCENARIO_FILE
+  delete process.env.FAKE_OLD_USER_ID
+  delete process.env.FAKE_REAL_LOGIN_RULE
+  delete process.env.FAKE_LOGIN_USER_ID
+  delete process.env.FAKE_LOGOUT_COUNT_FILE
+  process.env.FAKE_AUTH_USER_ID = '42'
+  delete process.env.FAKE_AUTH_USER_FILE
+
+  // D) Persisted loginState recovery across worker reload: fresh live QR files
+  // restore as `qr`; missing PNG files or interrupted `starting` never stick or
+  // display dead QRs.
+  const loginStateFile = join(dirname(shimDir), 'doubao-login-state.json')
+  writeFileSync(loginStateFile, JSON.stringify({
+    state: 'starting', message: 'interrupted while quitting', qrAsset: null, startedAt: Date.now(), afterSwitch: true
+  }), 'utf8')
+  assert.equal(testHooks.restorePersistedLoginState().state, 'idle', 'interrupted starting state must recover to idle, not spin forever')
+  writeFileSync(loginStateFile, JSON.stringify({
+    state: 'qr', message: 'old dead qr', qrAsset: 'assets/nonexistent-doubao-login-qr-dead.png', startedAt: Date.now(), afterSwitch: true
+  }), 'utf8')
+  const deadQrRecovered = testHooks.restorePersistedLoginState()
+  assert.equal(deadQrRecovered.state, 'expired', 'missing QR image on disk must never restore as a dead qr state')
+  assert.ok(!existsSync(resolve(deadQrRecovered.qrAsset ?? '')) || deadQrRecovered.qrAsset === null)
+
+  console.log('login QR format/IO retry, unique assets, transient retry, stale-ok switch, backoff cancel, real-string classification, real-lock retry, skip redundant logout, auto QR expiry refresh, preserved-session handling, auto-relogout on session restore, no-fence-before-QR, cross-account fence+model after scan, manual QR refresh switch semantics, loginState persistence recovery, and failure simulations passed')
 } finally {
   try { await testHooks.stopLogin('cancelled', 'test cleanup') } catch {}
   testHooks.clearLoginQr()

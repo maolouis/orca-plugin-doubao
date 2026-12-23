@@ -125,6 +125,10 @@ let usagePresentationQueue: Promise<void> = Promise.resolve()
 let identityMonitorBusy = false
 let switchSourceUserId: string | null = null
 let switchInProgress = false
+// Tracks whether the current/last login attempt belongs to the switch-account
+// flow so manual "refresh QR" keeps switch semantics instead of degrading to a
+// plain login that would immediately report the old account as signed in.
+let lastFlowAfterSwitch = false
 let loginProcess: ChildProcessByStdio<null, Readable, Readable> | null = null
 let loginTimer: ReturnType<typeof setTimeout> | null = null
 const loginTimers = new Set<ReturnType<typeof setTimeout>>()
@@ -1579,10 +1583,73 @@ async function fenceAccountSessions(): Promise<void> {
   usageCache = null
 }
 
+function loginStateFile(): string {
+  return process.env.DOUBAO_ACP_LOGIN_STATE_FILE || join(dirname(DEFAULT_SHIM_DIR), 'doubao-login-state.json')
+}
+
+function persistLoginState(next: DoubaoLoginState): void {
+  try {
+    const path = loginStateFile()
+    mkdirSync(dirname(path), { recursive: true })
+    const tmp = `${path}.tmp-${process.pid}`
+    writeFileSync(tmp, `${JSON.stringify({ ...next, afterSwitch: switchInProgress || lastFlowAfterSwitch })}\n`, 'utf8')
+    renameSync(tmp, path)
+  } catch { /* persistence is best effort */ }
+}
+
 function publishLogin(next: DoubaoLoginState): DoubaoLoginState {
   loginState = next
+  persistLoginState(next)
   try { api?.panels.post('doubao.loginChanged', next) } catch { /* no panel is open */ }
   return next
+}
+
+/** Restore login state after a panel/worker reload so a live QR never flashes
+ * back to an empty "尚未开始登录" view. Stale or orphaned states are resolved. */
+function restorePersistedLoginState(): DoubaoLoginState {
+  try {
+    const path = loginStateFile()
+    if (!existsSync(path)) return loginState
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as DoubaoLoginState
+    if (!saved || typeof saved.state !== 'string') return loginState
+    const startedAt = typeof saved.startedAt === 'number' ? saved.startedAt : Date.now()
+    const age = Math.max(0, Date.now() - startedAt)
+    if (saved.state === 'qr' && saved.qrAsset) {
+      const qrFile = join(pluginDir(), saved.qrAsset)
+      const maxQrAgeMs = envMs('DOUBAO_ACP_LOGIN_RESTORE_QR_MS', 180000, 1000)
+      if (age < maxQrAgeMs && existsSync(qrFile)) {
+        // A `doubao login` child spawned before the worker reload may still be
+        // waiting for the phone confirmation. Keep its QR visible; the 5s
+        // identity monitor marks it signed-in once the scan lands.
+        loginState = {
+          ...saved,
+          message: '二维码已保留，请用豆包 App 扫码并在手机上确认（若长时间无响应可点“刷新二维码”换新码）。',
+          startedAt
+        }
+        return loginState
+      }
+      clearLoginQr()
+      lastFlowAfterSwitch = Boolean((saved as DoubaoLoginState & { afterSwitch?: boolean }).afterSwitch)
+      return publishLogin({
+        state: 'expired',
+        message: '上次登录二维码已因后台重启而失效（后台重启会中断旧扫码进程）。请直接点击“刷新二维码”获取新二维码，无需重复点“引导换号”。',
+        qrAsset: null,
+        startedAt
+      })
+    }
+    if (saved.state === 'starting') {
+      return publishLogin({
+        state: 'idle',
+        message: '上次登录准备因后台重启中断，请点击“登录 CLI”或“引导换号”重新开始（未退出当前账号）。',
+        qrAsset: null,
+        startedAt: null
+      })
+    }
+    if (age < 10 * 60 * 1000) {
+      loginState = saved
+    }
+  } catch { /* keep default idle */ }
+  return loginState
 }
 
 function qrPathFromOutput(rawText: string): string | null {
@@ -1668,18 +1735,27 @@ async function finishLoginSuccess(runId: number, preservedSession = false): Prom
   statusCache = null
   usageCache = null
   switchInProgress = false
-  const switched = Boolean(switchSourceUserId && auth.userId && switchSourceUserId !== auth.userId)
+  lastFlowAfterSwitch = false
+  const switched = Boolean(!preservedSession && switchSourceUserId && auth.userId && switchSourceUserId !== auth.userId)
   switchSourceUserId = null
   const next = publishLogin({
     state: 'signed-in',
     message: preservedSession
       ? `CLI 当前已是登录状态${auth.userId ? `（用户 ${auth.userId}）` : ''}，官方登录保留了现有会话、未重复扫码。${models ? '模型列表已刷新。' : ''}如需换号请点击“引导换号”。`
-      : `登录成功${auth.userId ? `（用户 ${auth.userId}）` : ''}；${models ? `当前账号模型列表已刷新，会话将优先使用 ${models.selectedModelName}` : '模型列表暂未刷新，新会话将使用 CLI 当前默认模型'}。${switched ? '旧账号会话已隔离，' : ''}请新建聊天使用本次登录；若换号后额度提示授权属于旧账号，请在下方“更新额度授权 Cookie”中绑定新账号的网页 Cookie。`,
+      : switched
+        ? `换号成功${auth.userId ? `（新用户 ${auth.userId}）` : ''}；${models ? `新账号模型列表已刷新（优先使用 ${models.selectedModelName}）` : '模型列表暂未刷新，新会话将使用当前默认模型'}。旧账号会话即将隔离，请新建聊天使用新账号；若额度提示授权属于旧账号，可在下方“更新额度授权 Cookie”中绑定新账号网页 Cookie。`
+        : `登录成功${auth.userId ? `（用户 ${auth.userId}）` : ''}；${models ? `当前账号模型列表已刷新，会话将优先使用 ${models.selectedModelName}` : '模型列表暂未刷新，新会话将使用 CLI 当前默认模型'}。当前面板不会刷新中断，可继续在此聊天或新建聊天。`,
     qrAsset: null,
     startedAt: loginState.startedAt
   })
   try { api?.panels.post('doubao.changed', await buildStatus(false)) } catch { /* panel may be closed */ }
   if (api) await pushUsageStatus(true)
+  // Fence ONLY after the switch has completed and the userId actually changed.
+  // Fencing before QR display used to kill this panel's own bridge mid-click,
+  // causing the chat/panel reload that hid the QR.
+  if (switched) {
+    void fenceAccountSessions().catch(() => undefined)
+  }
   return next
 }
 
@@ -1702,6 +1778,7 @@ async function killLoginChild(child: ChildProcessByStdio<null, Readable, Readabl
 async function stopLogin(state: 'cancelled' | 'expired', message: string): Promise<DoubaoLoginState> {
   loginRunId++
   switchInProgress = false
+  lastFlowAfterSwitch = false
   modelRefreshGeneration++
   clearLoginTimers()
   const child = loginProcess
@@ -1720,7 +1797,18 @@ type LoginAttemptResult = {
   cancelled: boolean
   handled: boolean
   expired?: boolean
+  preservedSession?: boolean
   spawnError?: string
+}
+
+/** Official CLI 2.38.x in an already-signed-in state exits 0 in ~0.16s with
+ * `登录成功，账号已通过验证` and NO QR image (older builds said "Session preserved").
+ * Recognize all variants so a preserved session is never reported as "未能获取登录二维码". */
+function isPreservedSessionOutput(code: number | null, rawText: string): boolean {
+  const text = stripAnsi(rawText)
+  if (/^\s*QR_IMAGE\s*=/m.test(text)) return false
+  if (/Session preserved|保留当前会话|不重复扫码/i.test(text)) return true
+  return code === 0 && /登录成功|已通过验证/.test(text)
 }
 
 /**
@@ -1766,7 +1854,10 @@ function runOneLoginAttempt(runId: number, startedAt: number, attempt: number): 
       if (publishing || qrShown || settled) return
       publishing = true
       for (let i = 0; i < 40; i++) {
-        if (runId !== loginRunId || settled || child.exitCode !== null) {
+        // Only `close` (`settled`) ends publishing: exitCode flips before the
+        // final stdout chunk is delivered, so checking exitCode here dropped
+        // freshly printed QR_IMAGE paths right before delivery.
+        if (runId !== loginRunId || settled) {
           publishing = false
           return
         }
@@ -1779,10 +1870,11 @@ function runOneLoginAttempt(runId: number, startedAt: number, attempt: number): 
           const qrAsset = publishQr(source)
           if (runId !== loginRunId || settled) return
           qrShown = true
-          switchInProgress = false
           publishLogin({
             state: 'qr',
-            message: '请用豆包 App 扫码并在手机上确认登录（二维码约 60 秒有效，过期会自动换新码，无需手动刷新）。',
+            message: switchInProgress
+              ? '【换号登录】请用新账号的豆包 App 扫码并在手机上确认（二维码约 60 秒有效，过期自动换新码，本面板不会刷新退出）。'
+              : '请用豆包 App 扫码并在手机上确认登录（二维码约 60 秒有效，过期会自动换新码，无需手动刷新）。',
             qrAsset,
             startedAt
           })
@@ -1847,10 +1939,9 @@ function runOneLoginAttempt(runId: number, startedAt: number, attempt: number): 
         }
         const clean = stripAnsi(output)
         if (!qrShown) {
-          const preserved = code === 0 && /Session preserved|保留当前会话/i.test(clean)
-          if (preserved) {
-            const next = await finishLoginSuccess(runId, true)
-            finish({ qrShown: true, code, output: `${output}\n${next.message}`, cancelled: false, handled: next.state === 'signed-in' })
+          if (isPreservedSessionOutput(code, clean)) {
+            clearLoginQr()
+            finish({ qrShown: false, code, output, cancelled: false, handled: false, preservedSession: true })
             return
           }
           finish({ qrShown: false, code, output: lastQrError ? `${output}\n${lastQrError}` : output, cancelled: false, handled: false, spawnError: spawnErrorMessage })
@@ -1867,7 +1958,7 @@ function runOneLoginAttempt(runId: number, startedAt: number, attempt: number): 
           switchInProgress = false
           publishLogin({
             state: 'failed',
-            message: '你已在手机上拒绝本次登录。如需换号，请点击“登录 CLI”重新生成二维码。',
+            message: '你已在手机上拒绝本次登录。如需换号，请点击“引导换号”或“刷新二维码”重新获取二维码。',
             qrAsset: null,
             startedAt
           })
@@ -1911,12 +2002,80 @@ function loginTransientOutput(text: string, code: number | null, spawnError?: st
   return /conflict|正在切换账号|稍后重试|共享服务|ShellAPI|服务正在停止|无法确认登录状态|复核|等待服务响应超时|连接共享服务超时|服务路径无效|已有登录正在进行|无法启动共享服务|正被其他|进程使用|等待该进程退出|登录会话服务|登录会话初始化失败|无法建立登录会话|无法初始化登录流程|无法连接登录服务|登录服务暂时不可用|身份验证服务|设备注册服务|登录服务返回了无法识别的结果|无法生成或保存二维码|二维码已过期|二维码.*过期|等待二维码输出超时|二维码文件读取失败|扫码等待超时|超时|timed?\s*out|discovery|mojo\.connect/i.test(text)
 }
 
+async function ensureLoggedOutForSwitch(
+  runId: number,
+  startedAt: number,
+  budgetMs: number,
+  forceLogout = false
+): Promise<{ ok: boolean; cancelled: boolean; detail: string }> {
+  const deadline = Date.now() + budgetMs
+  let logoutCount = 0
+  let lastLogoutAt = 0
+  const doLogout = async (): Promise<void> => {
+    logoutCount++
+    lastLogoutAt = Date.now()
+    await run(DOUBAO_EXE, ['logout'], envMs('DOUBAO_ACP_LOGOUT_TIMEOUT_MS', 45000, 100))
+  }
+
+  if (forceLogout) {
+    if (runId !== loginRunId) return { ok: false, cancelled: true, detail: 'cancelled' }
+    await doLogout()
+  } else {
+    let pre = await readAuth(false)
+    if (runId !== loginRunId) return { ok: false, cancelled: true, detail: 'cancelled' }
+    if (pre.state === 'failed') {
+      // Double-check after a short grace window so a brief transient logged-out
+      // reply during service warm-up is not mistaken for a clean logout.
+      await sleepMs(600)
+      if (runId !== loginRunId) return { ok: false, cancelled: true, detail: 'cancelled' }
+      pre = await readAuth(false)
+      if (pre.state === 'failed') return { ok: true, cancelled: false, detail: 'already logged out' }
+    }
+    await doLogout()
+  }
+
+  let lastDetail = '登录服务仍在响应中'
+  while (Date.now() < deadline) {
+    if (runId !== loginRunId) return { ok: false, cancelled: true, detail: 'cancelled' }
+    const auth = await readAuth(false)
+    if (runId !== loginRunId) return { ok: false, cancelled: true, detail: 'cancelled' }
+    lastDetail = auth.detail || auth.state
+    if (auth.state === 'failed') {
+      await sleepMs(600)
+      if (runId !== loginRunId) return { ok: false, cancelled: true, detail: 'cancelled' }
+      const confirm = await readAuth(false)
+      if (runId !== loginRunId) return { ok: false, cancelled: true, detail: 'cancelled' }
+      if (confirm.state === 'failed') {
+        statusCache = null
+        return { ok: true, cancelled: false, detail: 'logged out' }
+      }
+      lastDetail = confirm.detail || confirm.state
+    }
+    // Re-issue logout only when the session is still demonstrably `ok` 15s after
+    // the previous logout. Never spam logout on `unknown` warm-up errors: that
+    // tears the shared service down repeatedly and causes `conflict` loops.
+    if (auth.state === 'ok' && logoutCount < 3 && Date.now() - lastLogoutAt >= 15000) {
+      await doLogout()
+    }
+    const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000))
+    publishLogin({
+      state: 'starting',
+      message: `正在退出旧账号并等待登录服务就绪（已等待 ${elapsed}s，请勿重复点击）…`,
+      qrAsset: null,
+      startedAt
+    })
+    await sleepMs(1200)
+  }
+  return { ok: false, cancelled: false, detail: lastDetail }
+}
+
 async function runLoginFlow(runId: number, afterSwitch: boolean): Promise<void> {
   const startedAt = loginState.startedAt ?? Date.now()
-  const budgetMs = envMs('DOUBAO_ACP_LOGIN_BUDGET_MS', 300000, 500)
+  const budgetMs = envMs('DOUBAO_ACP_LOGIN_BUDGET_MS', 420000, 500)
   const retryBaseMs = envMs('DOUBAO_ACP_LOGIN_RETRY_MS', 3000, 20)
   const maxAutoQrRefreshes = Math.max(0, Number(process.env.DOUBAO_ACP_MAX_QR_REFRESHES ?? 3) || 3)
   let autoQrRefreshes = 0
+  let preservedRecoveries = 0
   let lastExpired = false
   try {
     for (let attempt = 1; ; attempt++) {
@@ -1925,6 +2084,49 @@ async function runLoginFlow(runId: number, afterSwitch: boolean): Promise<void> 
       if (outcome.cancelled || runId !== loginRunId) return
       if (outcome.handled) {
         switchInProgress = false
+        return
+      }
+      if (outcome.preservedSession) {
+        if (!afterSwitch) {
+          // Plain login: official CLI kept the existing session and printed
+          // 登录成功 / Session preserved without a QR. Report it accurately.
+          await finishLoginSuccess(runId, true)
+          return
+        }
+        // Switch flow: a logged-in session came back (or never left), so the
+        // official CLI refused to emit a QR. Log out again and keep trying to
+        // get an actual QR; NEVER return this old account as "switch success".
+        preservedRecoveries++
+        if (preservedRecoveries <= 3 && Date.now() - startedAt + 15000 < budgetMs) {
+          publishLogin({
+            state: 'starting',
+            message: `旧账号会话被后台自动恢复（官方未生成新二维码），正在重新退出并获取新号二维码（自动恢复 ${preservedRecoveries}/3）…`,
+            qrAsset: null,
+            startedAt
+          })
+          const reOut = await ensureLoggedOutForSwitch(runId, startedAt, envMs('DOUBAO_ACP_SWITCH_RELOGOUT_BUDGET_MS', 90000, 1000), true)
+          if (reOut.cancelled || runId !== loginRunId) return
+          if (reOut.ok) continue
+          clearLoginQr()
+          switchInProgress = false
+          switchSourceUserId = null
+          publishLogin({
+            state: 'failed',
+            message: `换号中重新退出旧账号未完成（${reOut.detail.slice(-160)}）。请在终端执行 doubao logout 确认已退出后，再点击“引导换号”。`,
+            qrAsset: null,
+            startedAt
+          })
+          return
+        }
+        clearLoginQr()
+        switchInProgress = false
+        switchSourceUserId = null
+        publishLogin({
+          state: 'failed',
+          message: '旧账号会话多次被系统自动恢复，官方 login 未生成新二维码。请在终端手动执行 doubao logout，确认提示“当前未登录/已退出登录”后，回到面板点击“登录 CLI”扫码换号。',
+          qrAsset: null,
+          startedAt
+        })
         return
       }
       lastExpired = Boolean(outcome.expired)
@@ -1950,6 +2152,7 @@ async function runLoginFlow(runId: number, afterSwitch: boolean): Promise<void> 
         }
       }
       switchInProgress = false
+      switchSourceUserId = null
       clearLoginQr()
       const shortDetail = clean.slice(-200) || outcome.spawnError || `退出码 ${outcome.code ?? '?'}`
       publishLogin({
@@ -1983,11 +2186,12 @@ function startLoginInternal(forceRestart: boolean): DoubaoLoginState {
     if (switchInProgress) return loginState
     if (loginProcess && loginProcess.exitCode === null && (loginState.state === 'starting' || loginState.state === 'qr')) return loginState
   }
+  // Resuming an unfinished switch via "刷新二维码" must keep switch semantics.
+  const resumeSwitch = forceRestart && (switchInProgress || lastFlowAfterSwitch)
   // Invalidate any previous background loop without publishing an intermediate
   // 'cancelled' state over the new 'starting' state.
   loginRunId++
   const runId = loginRunId
-  switchInProgress = false
   clearLoginTimers()
   const previousChild = loginProcess
   loginProcess = null
@@ -1996,8 +2200,43 @@ function startLoginInternal(forceRestart: boolean): DoubaoLoginState {
   statusCache = null
   clearLoginQr()
   const startedAt = Date.now()
-  publishLogin({ state: 'starting', message: '正在启动官方豆包 CLI 登录并获取二维码…', qrAsset: null, startedAt })
-  void runLoginFlow(runId, false)
+  lastFlowAfterSwitch = resumeSwitch
+  publishLogin({
+    state: 'starting',
+    message: resumeSwitch ? '正在继续换号：确认旧账号已退出并获取新二维码…' : '正在启动官方豆包 CLI 登录并获取二维码…',
+    qrAsset: null,
+    startedAt
+  })
+  if (resumeSwitch) {
+    switchInProgress = true
+    if (!switchSourceUserId) switchSourceUserId = lastAuthUserId
+    void (async () => {
+      try {
+        const out = await ensureLoggedOutForSwitch(runId, startedAt, envMs('DOUBAO_ACP_SWITCH_LOGOUT_BUDGET_MS', 120000, 1000), false)
+        if (out.cancelled || runId !== loginRunId) return
+        if (!out.ok) {
+          switchInProgress = false
+          publishLogin({
+            state: 'failed',
+            message: `换号前退出旧账号未完成（${out.detail.slice(-160)}）。请在终端运行 doubao logout 确认已退出后再重试。`,
+            qrAsset: null,
+            startedAt
+          })
+          return
+        }
+        publishLogin({ state: 'starting', message: '旧账号已退出，正在请求官方新登录二维码…', qrAsset: null, startedAt })
+        await runLoginFlow(runId, true)
+      } catch (error) {
+        if (runId !== loginRunId) return
+        switchInProgress = false
+        publishLogin({ state: 'failed', message: `换号刷新中断：${error instanceof Error ? error.message : String(error)}`, qrAsset: null, startedAt })
+      }
+    })()
+  } else {
+    switchInProgress = false
+    switchSourceUserId = null
+    void runLoginFlow(runId, false)
+  }
   return loginState
 }
 
@@ -2006,13 +2245,9 @@ async function startLogin(): Promise<DoubaoLoginState> {
 }
 
 async function switchAccount(): Promise<DoubaoLoginState> {
+  // Never interrupt an in-flight switch (double click / panel remount retry).
   if (switchInProgress) return loginState
-  if (loginProcess && loginProcess.exitCode === null && loginState.state === 'qr') {
-    return publishLogin({
-      ...loginState,
-      message: '当前换号二维码仍在有效期内，请直接用豆包 App 扫码；若二维码已扫不上，请点击“刷新二维码”而不是重复换号。'
-    })
-  }
+  if (loginProcess && loginProcess.exitCode === null && loginState.state === 'starting' && lastFlowAfterSwitch) return loginState
   if (!existsSync(DOUBAO_EXE)) {
     return publishLogin({ state: 'failed', message: `未找到官方豆包 CLI：${DOUBAO_EXE}`, qrAsset: null, startedAt: null })
   }
@@ -2024,6 +2259,7 @@ async function switchAccount(): Promise<DoubaoLoginState> {
   if (previousChild) void killLoginChild(previousChild)
 
   switchInProgress = true
+  lastFlowAfterSwitch = true
   switchSourceUserId = lastAuthUserId
   modelRefreshGeneration++
   clearLoginQr()
@@ -2043,46 +2279,30 @@ async function switchAccount(): Promise<DoubaoLoginState> {
       pendingModelPreference = readLastModelPreference(dir) ?? modelPreference(readAccountModelState(dir))
       clearAccountModelState(dir)
 
-      // Skip a redundant logout when the CLI is already logged out: repeated
-      // `logout` calls tear down the shared service again and race QR creation.
-      const preAuth = await readAuth(false)
-      if (runId !== loginRunId) return
-      let result = { ok: true, text: 'already logged out', stdout: '' }
-      if (preAuth.state !== 'failed') {
+      // Strictly confirm `auth status` reports logged-out (`failed`) before
+      // spawning `doubao login`. Calling `login` while still logged in makes the
+      // official CLI exit 0 in 0.16s with "登录成功，账号已通过验证" and NO QR.
+      const out = await ensureLoggedOutForSwitch(runId, startedAt, envMs('DOUBAO_ACP_SWITCH_LOGOUT_BUDGET_MS', 180000, 1000), false)
+      if (out.cancelled || runId !== loginRunId) return
+      if (!out.ok) {
+        switchInProgress = false
+        switchSourceUserId = null
         publishLogin({
-          state: 'starting',
-          message: '正在退出旧账号并释放登录服务占用…',
+          state: 'failed',
+          message: `官方退出旧账号未完成确认（${out.detail.slice(-160)}），未继续请求二维码以免退回原账号。请在终端运行 doubao logout 确认退出后，再点击“引导换号”。`,
           qrAsset: null,
           startedAt
         })
-        result = await run(DOUBAO_EXE, ['logout'], envMs('DOUBAO_ACP_LOGOUT_TIMEOUT_MS', 45000, 100))
+        return
       }
-      if (runId !== loginRunId) return
-      // Fence after logout so Orca is not spawning fresh ACP children into the
-      // service while logout is tearing down its JS runtime.
-      await fenceAccountSessions()
-      if (runId !== loginRunId) return
-      statusCache = null
 
-      if (!result.ok) {
-        const after = await readAuth(false)
-        if (runId !== loginRunId) return
-        if (after.state === 'ok') {
-          switchInProgress = false
-          switchSourceUserId = null
-          publishLogin({
-            state: 'failed',
-            message: `官方退出登录未完成（${stripAnsi(result.text).slice(-160) || '服务忙或超时'}），当前账号仍处于登录状态。请点击“刷新二维码”或重试“引导换号”，也可在终端运行 doubao logout。`,
-            qrAsset: null,
-            startedAt
-          })
-          return
-        }
-      }
-      clearAccountModelState(dir)
+      // IMPORTANT: do NOT call fenceAccountSessions() here. Killing the active
+      // bridge before QR display caused this panel's host chat to reconnect and
+      // wipe the QR. Fencing runs only AFTER a confirmed cross-account switch.
+      statusCache = null
       publishLogin({
         state: 'starting',
-        message: '已退出旧账号，正在请求官方登录二维码（后台服务重启期间会自动重试）…',
+        message: '旧账号已退出，正在请求官方登录二维码（后台服务重启期间会自动重试）…',
         qrAsset: null,
         startedAt
       })
@@ -2090,6 +2310,7 @@ async function switchAccount(): Promise<DoubaoLoginState> {
     } catch (error) {
       if (runId !== loginRunId) return
       switchInProgress = false
+      switchSourceUserId = null
       publishLogin({
         state: 'failed',
         message: `换号流程中断：${error instanceof Error ? error.message : String(error)}。请点击“登录 CLI”重新登录。`,
@@ -2106,6 +2327,12 @@ async function checkActiveIdentity(): Promise<void> {
   identityMonitorBusy = true
   try {
     const probe = await currentActiveAuth(false)
+    // A QR restored after a worker reload has no loginProcess in this worker;
+    // once the phone scan lands in the shared service, settle to signed-in here.
+    if (loginState.state === 'qr' && !loginProcess && probe.auth.state === 'ok' && probe.observation.verifiedUserId) {
+      await finishLoginSuccess(loginRunId, false)
+      return
+    }
     if (probe.observation.transitioned) await refreshModelsForObservation(probe.observation)
     if (probe.observation.transitioned && probe.observation.verifiedUserId) {
       await pushUsageStatus(true)
@@ -2119,6 +2346,8 @@ async function checkActiveIdentity(): Promise<void> {
 export const testHooks = {
   loginState: (): DoubaoLoginState => loginState,
   startLogin,
+  startLoginInternal,
+  restorePersistedLoginState,
   stopLogin,
   switchAccount,
   clearLoginQr,
@@ -2144,6 +2373,7 @@ export const testHooks = {
 
 export default function activate(orca: OrcaWorkerApi): void {
   api = orca
+  restorePersistedLoginState()
   orca.panels.handle('doubao.status', async (input) => buildStatus(input?.force === true))
   orca.panels.handle('doubao.usage', async (input) => pushUsageStatus(input?.force === true))
   orca.panels.handle('doubao.usage.cookie.set', async (input) => setUsageCookie(input?.cookie ?? ''))
