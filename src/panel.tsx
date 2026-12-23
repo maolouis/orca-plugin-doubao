@@ -3,7 +3,7 @@
 import { atom, Badge, Box, Button, Card, Collapsible, Heading, Image, Input, plugin, read, Row, set, shell, Spinner, Stack, Table, Text, type PanelContext } from 'orca'
 import type { DoubaoLoginState, DoubaoStatus, DoubaoUsage } from './protocol'
 
-const status = atom<DoubaoStatus | null>(null)
+const status = atom<DoubaoStatus | null>('status', null, { persist: 'plugin' })
 const usage = atom<DoubaoUsage | null>(null)
 const busy = atom<string | null>(null)
 const message = atom<string>('')
@@ -11,8 +11,10 @@ const logs = atom<string>('')
 const confirmingRestore = atom<boolean>(false)
 const modelRange = atom<'today' | '30d'>('30d')
 const detailOpen = atom<boolean>(false)
-const login = atom<DoubaoLoginState | null>(null)
-const confirmingSwitch = atom<boolean>(false)
+// Named + persisted so a panel remount never flashes back to the empty initial
+// screen over a QR that is already on screen.
+const login = atom<DoubaoLoginState | null>('login', null, { persist: 'plugin' })
+const confirmingSwitch = atom<boolean>('confirming-switch', false)
 const cookieOpen = atom<boolean>(false)
 const cookieDraft = atom<string>('')
 
@@ -78,9 +80,10 @@ async function switchAccount(): Promise<void> {
   set(login, { state: 'starting', message: '正在退出旧账号并准备登录二维码…', qrAsset: null, startedAt: Date.now() })
   set(message, '正在换号：后台会自动等待豆包登录服务恢复并生成二维码，无需重复点击；二维码出现后请在约 60 秒内用豆包 App 扫码。')
   try {
-    withdrawUsage()
     set(login, await plugin.request('doubao.account.switch', { confirmed: true }, { timeoutMs: 120_000 }))
-    set(status, await plugin.request('doubao.status', { force: true }))
+    // Do NOT call `doubao.status { force: true }` here: it spawns an online
+    // `auth status` check right while logout is restarting the shared service,
+    // worsening lock contention and flashing the header card.
   } catch (error) {
     set(message, `换号请求未完成：${error instanceof Error ? error.message : String(error)}。可在下方查看登录状态或点“登录 CLI”。`)
   } finally {
@@ -600,15 +603,15 @@ export default function Panel() {
               </Row>
               <Text muted size="xs">{s.auth.detail}</Text>
               {s.auth.userId ? <Text muted size="xs">当前用户 ID：{s.auth.userId}</Text> : null}
-              {loginInfo?.state === 'starting' ? (
-                <Stack gap="xs">
-                  <Spinner label={loginInfo.message} />
-                  {loginElapsed !== null ? <Text muted size="xs">已用时 {loginElapsed}s（后台服务重启恢复时最长自动重试约 3 分钟，可随时取消）</Text> : null}
-                </Stack>
-              ) : loginInfo?.qrAsset ? (
+              {loginInfo?.qrAsset && (loginInfo.state === 'qr' || loginInfo.state === 'starting') ? (
                 <Stack gap="xs">
                   <Image src={loginInfo.qrAsset} alt="豆包 CLI 登录二维码" size="md" fit="contain" rounded />
                   <Text muted size="xs">{loginInfo.message}{loginElapsed !== null ? `（已等待 ${loginElapsed}s）` : ''}</Text>
+                </Stack>
+              ) : loginInfo?.state === 'starting' ? (
+                <Stack gap="xs">
+                  <Spinner label={loginInfo.message} />
+                  {loginElapsed !== null ? <Text muted size="xs">已用时 {loginElapsed}s（后台服务重启恢复时会自动重试，二维码生成后自动显示，请勿重复点击）</Text> : null}
                 </Stack>
               ) : loginInfo ? <Text muted size="xs">{loginInfo.message}</Text> : null}
               <Row gap="xs" wrap>
@@ -624,12 +627,12 @@ export default function Panel() {
                     取消登录
                   </Button>
                 ) : null}
-                {loginInfo && loginInfo.state !== 'idle' && loginInfo.state !== 'starting' ? (
+                {loginInfo && loginInfo.state !== 'idle' && (loginInfo.state !== 'starting' || (loginElapsed !== null && loginElapsed >= 30)) ? (
                   <Button variant="ghost" icon="refresh" onPress={() => void loginAction('doubao.login.refresh')} disabled={b !== null}>
-                    刷新二维码
+                    {loginInfo.state === 'starting' ? '卡住了？重新获取二维码' : loginInfo.state === 'qr' ? '手动换新码' : '刷新二维码'}
                   </Button>
                 ) : null}
-                <Button variant="ghost" tone={switchConfirm ? 'danger' : undefined} onPress={() => void switchAccount()} disabled={b !== null}>
+                <Button variant="ghost" tone={switchConfirm ? 'danger' : undefined} onPress={() => void switchAccount()} disabled={b !== null || loginInfo?.state === 'starting'}>
                   {switchConfirm ? '确认退出并换号' : '引导换号'}
                 </Button>
               </Row>

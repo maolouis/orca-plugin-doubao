@@ -207,6 +207,24 @@ int main(int argc, char **argv) {
             snprintf(buf, sizeof(buf), "%d", scAttempt);
             write_text_file(scFile, buf);
         }
+        /* Real CLI behavior (2.38.x): when already signed in, `doubao login`
+         * exits 0 in ~0.16s with login-preserved text and NO QR image. */
+        const char *realRule = getenv("FAKE_REAL_LOGIN_RULE");
+        if (scenario && strcmp(scenario, "restore_session_once") == 0 && scAttempt == 1) {
+            const char *restoreAuth = getenv("FAKE_AUTH_FILE");
+            if (restoreAuth && restoreAuth[0]) write_text_file(restoreAuth, "restored-session");
+            if (getenv("FAKE_OLD_USER_ID") && getenv("FAKE_OLD_USER_ID")[0]) {
+                write_text_file(getenv("FAKE_AUTH_USER_FILE"), getenv("FAKE_OLD_USER_ID"));
+            }
+            fputs("\347\231\273\345\275\225\346\210\220\345\212\237\357\274\214\350\264\246\345\217\267\345\267\262\351\200\232\350\277\207\351\252\214\350\257\201\012", stdout);
+            fflush(stdout);
+            return 0;
+        }
+        if (realRule && strcmp(realRule, "1") == 0 && file_exists(getenv("FAKE_AUTH_FILE"))) {
+            fputs("\347\231\273\345\275\225\346\210\220\345\212\237\357\274\214\350\264\246\345\217\267\345\267\262\351\200\232\350\277\207\351\252\214\350\257\201\012", stdout);
+            fflush(stdout);
+            return 0;
+        }
         if (scenario && strcmp(scenario, "real_lock") == 0) {
             int need = getenv("FAKE_LOGIN_SCENARIO_COUNT") ? atoi(getenv("FAKE_LOGIN_SCENARIO_COUNT")) : 3;
             if (scAttempt <= need) {
