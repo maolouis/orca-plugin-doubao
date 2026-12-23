@@ -11,7 +11,7 @@ import type { Readable } from 'node:stream'
 import { createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { StringDecoder } from 'node:string_decoder'
 
 const IS_WIN = process.platform === 'win32'
@@ -1793,15 +1793,26 @@ async function finishLoginSuccess(runId: number, preservedSession = false): Prom
 
 async function killLoginChild(child: ChildProcessByStdio<null, Readable, Readable> | null): Promise<void> {
   if (!child || child.exitCode !== null) return
+  const pid = child.pid
   await new Promise<void>((resolveWait) => {
     let settled = false
+    let treeTimer: ReturnType<typeof setTimeout> | null = null
     const done = (): void => {
       if (settled) return
       settled = true
+      if (treeTimer) clearTimeout(treeTimer)
       clearTimeout(timer)
       resolveWait()
     }
-    const timer = setTimeout(done, 1500)
+    // Escalate on Windows if the direct child ignores TerminateProcess or spawns helpers:
+    // kill the whole process tree so no orphan login keeps polling passport in the background.
+    if (IS_WIN && pid) {
+      treeTimer = setTimeout(() => {
+        if (settled || child.exitCode !== null) return
+        try { execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: 3000 }, () => {}) } catch { /* best effort */ }
+      }, 700)
+    }
+    const timer = setTimeout(done, 2200)
     child.once('close', done)
     try { child.kill() } catch { done() }
   })
@@ -1816,9 +1827,9 @@ async function stopLogin(state: 'cancelled' | 'expired', message: string): Promi
   const child = loginProcess
   loginProcess = null
   if (state === 'cancelled') switchSourceUserId = null
+  clearLoginQr()
   const next = publishLogin({ state, message, qrAsset: null, startedAt: loginState.startedAt })
   await killLoginChild(child)
-  clearLoginQr()
   return next
 }
 
@@ -1997,20 +2008,13 @@ function runOneLoginAttempt(runId: number, startedAt: number, attempt: number): 
           finish({ qrShown: true, code, output, cancelled: false, handled: true })
           return
         }
-        // Recoverable only: QR expired OR login/shared service restarted while
-        // scanning. Hard errors (e.g. generic Login failed) surface immediately.
-        const recoverable = /二维码.*(过期|失效)|过期.*二维码|expired|等待扫码确认超时|扫码确认超时|超时|timed?\s*out/i.test(clean) ||
-          loginTransientOutput(clean, code)
+        // Only genuine QR expiry / scan-timeout triggers automatic QR replacement.
+        // Passport rejections (e.g. HTTP 403 "身份验证服务出错") and local service
+        // warm-up errors are returned unhandled to runLoginFlow so they follow
+        // strictly bounded retry budgets instead of cycling QR codes.
+        const recoverable = /二维码.*(过期|失效)|过期.*二维码|登录二维码已过期|QR code expired|\bexpired\b|等待扫码确认超时|扫码确认超时|扫码等待超时/i.test(clean)
         if (!recoverable) {
-          switchInProgress = false
-          const tailLines = clean.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith('[cli-chat]')).slice(-2).join('；').slice(0, 220)
-          publishLogin({
-            state: 'failed',
-            message: `官方 CLI 登录未完成（exit ${code ?? '?'}${tailLines ? `：${tailLines}` : ''}）。请点击“登录 CLI”或“刷新二维码”重试。`,
-            qrAsset: null,
-            startedAt
-          })
-          finish({ qrShown: true, code, output, cancelled: false, handled: true })
+          finish({ qrShown: true, code, output: clean, cancelled: false, handled: false, spawnError: spawnErrorMessage })
           return
         }
         finish({
@@ -2026,12 +2030,48 @@ function runOneLoginAttempt(runId: number, startedAt: number, attempt: number): 
   })
 }
 
+/**
+ * Strictly local cold-start / IPC / session-lock failures only.
+ * Never include generic "稍后重试" / "超时" / "身份验证服务" here: official
+ * CLI 2.38.4 prints those when passport rejects QR polling with HTTP 403, and
+ * treating them as local cold-start caused an endless 7-minute retry storm.
+ */
+function loginPassportFailureOutput(text: string): boolean {
+  return /身份验证服务|登录服务暂时不可用|登录服务返回了无法识别的结果|无法完成设备注册|设备注册服务|登录会话初始化失败|无法建立登录会话|无法初始化登录流程|无法连接登录服务|稍后重试|http_status=403|HTTP\s*403|\b403\s*Forbidden\b/i.test(text)
+}
+
 function loginTransientOutput(text: string, code: number | null, spawnError?: string): boolean {
-  if (spawnError && /ENOENT|EAGAIN|EBUSY|spawn/i.test(spawnError)) return true
-  if (code === 7) return true
   // Never auto-retry explicit user rejection or extra-verification requirements.
   if (/拒绝.*登录|拒绝本次登录|该账号需要额外验证|无法创建二维码临时目录/.test(text)) return false
-  return /conflict|正在切换账号|稍后重试|共享服务|ShellAPI|服务正在停止|无法确认登录状态|复核|等待服务响应超时|连接共享服务超时|服务路径无效|已有登录正在进行|无法启动共享服务|正被其他|进程使用|等待该进程退出|登录会话服务|登录会话初始化失败|无法建立登录会话|无法初始化登录流程|无法连接登录服务|登录服务暂时不可用|身份验证服务|设备注册服务|登录服务返回了无法识别的结果|无法生成或保存二维码|二维码已过期|二维码.*过期|等待二维码输出超时|二维码文件读取失败|扫码等待超时|超时|timed?\s*out|discovery|mojo\.connect/i.test(text)
+  const localServiceError = /conflict: 共享服务|正在切换账号|ShellAPI|服务正在停止|无法确认登录状态|在线复核|连接共享服务超时|服务路径无效|已有登录正在进行|无法启动共享服务|共享服务启动期间退出|共享服务正在停止|等待共享服务响应超时|共享服务返回了无效的连接信息|共享服务连接已断开|尚未完成连接就与共享服务断开|正被其他.*进程使用|登录会话正被其他|等待该进程退出|等待二维码输出超时|二维码文件读取失败|discovery|mojo\.connect/i.test(text)
+  if (spawnError && /ENOENT|EAGAIN|EBUSY|spawn/i.test(spawnError)) return true
+  if (code === 7 && !/身份验证服务|http_status=403/i.test(text)) return true
+  return localServiceError && !/身份验证服务|http_status=403/i.test(text)
+}
+
+/** Human-readable CLI error tail without chromium log noise or QR temp paths. */
+function formatCliFailureDetail(text: string, code: number | null, spawnError?: string): string {
+  const clean = stripAnsi(text)
+  const lines = clean
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('[cli-chat]') && !/^\[\d+:\d+:/.test(line) && !/^QR_IMAGE\s*=/i.test(line) && !/^QR code:\s*\S+/i.test(line) && !line.includes('QR_IMAGE='))
+  const joined = lines.slice(-3).join('；').replace(/\s+/g, ' ').trim().slice(0, 220)
+  return joined || spawnError || `退出码 ${code ?? '?'}`
+}
+
+/** Cancellable backoff: wakes within <=150ms when loginRunId advances (cancel/refresh). */
+async function sleepLoginBackoff(ms: number, runId: number): Promise<void> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (runId !== loginRunId) return
+    await sleepMs(Math.min(150, Math.max(1, deadline - Date.now())))
+  }
+}
+
+function envCount(name: string, fallback: number, min = 0): number {
+  const raw = Number(process.env[name])
+  return Number.isInteger(raw) && raw >= min ? raw : fallback
 }
 
 async function ensureLoggedOutForSwitch(
@@ -2104,17 +2144,29 @@ async function ensureLoggedOutForSwitch(
 
 async function runLoginFlow(runId: number, afterSwitch: boolean): Promise<void> {
   const startedAt = loginState.startedAt ?? Date.now()
-  const budgetMs = envMs('DOUBAO_ACP_LOGIN_BUDGET_MS', 420000, 500)
+  const budgetMs = envMs('DOUBAO_ACP_LOGIN_BUDGET_MS', 180000, 500)
   const retryBaseMs = envMs('DOUBAO_ACP_LOGIN_RETRY_MS', 3000, 20)
-  const maxAutoQrRefreshes = Math.max(0, Number(process.env.DOUBAO_ACP_MAX_QR_REFRESHES ?? 3) || 3)
+  const maxAutoQrRefreshes = envCount('DOUBAO_ACP_MAX_QR_REFRESHES', 3, 0)
+  const maxTransientRetries = envCount('DOUBAO_ACP_MAX_TRANSIENT_RETRIES', 6, 0)
+  const maxPassportRetries = envCount('DOUBAO_ACP_LOGIN_PASSPORT_RETRIES', 1, 0)
   let autoQrRefreshes = 0
+  let transientRetries = 0
+  let passportRetries = 0
   let preservedRecoveries = 0
   let lastExpired = false
+  let lastPassportFailure = false
   try {
     for (let attempt = 1; ; attempt++) {
       if (runId !== loginRunId) return
+      const attemptStart = Date.now()
       const outcome = await runOneLoginAttempt(runId, startedAt, attempt)
       if (outcome.cancelled || runId !== loginRunId) return
+      if (!outcome.handled && !outcome.preservedSession) {
+        try {
+          const detailForLog = formatCliFailureDetail(outcome.output, outcome.code, outcome.spawnError).slice(0, 160)
+          console.warn(`[doubao-login] attempt=${attempt} exit=${outcome.code ?? '?'} ms=${Date.now() - attemptStart} expired=${Boolean(outcome.expired)} :: ${detailForLog}`)
+        } catch { /* logging must never break login */ }
+      }
       if (outcome.handled) {
         switchInProgress = false
         return
@@ -2163,36 +2215,52 @@ async function runLoginFlow(runId: number, afterSwitch: boolean): Promise<void> 
         return
       }
       lastExpired = Boolean(outcome.expired)
-      const clean = stripAnsi(outcome.output).replace(/\s+/g, ' ').trim()
-      const canAutoRefresh = outcome.expired ? autoQrRefreshes < maxAutoQrRefreshes : true
-      if (canAutoRefresh && (outcome.expired || loginTransientOutput(outcome.output, outcome.code, outcome.spawnError))) {
-        if (outcome.expired) autoQrRefreshes++
-        const delay = outcome.expired ? Math.min(1200, retryBaseMs) : Math.min(retryBaseMs * Math.min(attempt, 4), 15000)
-        if (Date.now() - startedAt + delay < budgetMs) {
-          const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000))
-          publishLogin({
-            state: 'starting',
-            message: outcome.expired
-              ? `二维码已过期或登录会话中断，正在自动获取新二维码（自动换码 ${autoQrRefreshes}/${maxAutoQrRefreshes} 次）…`
-              : afterSwitch || attempt > 1
-                ? `豆包后台登录服务仍在恢复，正在自动重试获取二维码（第 ${attempt + 1} 次尝试，已等待 ${elapsed}s）…`
-                : `正在等待豆包后台服务准备就绪（已等待 ${elapsed}s）…`,
-            qrAsset: null,
-            startedAt
-          })
-          await sleepMs(delay)
-          continue
+      lastPassportFailure = !lastExpired && !loginTransientOutput(outcome.output, outcome.code, outcome.spawnError) && loginPassportFailureOutput(outcome.output)
+      let nextDelay: number | null = null
+      if (lastExpired && autoQrRefreshes < maxAutoQrRefreshes) {
+        autoQrRefreshes++
+        nextDelay = Math.min(1200, retryBaseMs)
+      } else if (!lastExpired && loginTransientOutput(outcome.output, outcome.code, outcome.spawnError)) {
+        const nextTransient = transientRetries + 1
+        const localBudgetMs = Math.min(budgetMs, 90000)
+        const delay = Math.min(retryBaseMs * Math.min(nextTransient, 4), 10000)
+        if (nextTransient <= maxTransientRetries && Date.now() - startedAt + delay < localBudgetMs) {
+          transientRetries = nextTransient
+          nextDelay = delay
         }
+      } else if (lastPassportFailure && passportRetries < maxPassportRetries) {
+        const delay = Math.min(Math.max(retryBaseMs, 1000), 5000)
+        passportRetries++
+        nextDelay = delay
       }
+
+      if (nextDelay !== null && Date.now() - startedAt + nextDelay < budgetMs) {
+        const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000))
+        clearLoginQr()
+        const message = lastExpired
+          ? `二维码已过期，正在自动获取新二维码（自动换码 ${autoQrRefreshes}/${maxAutoQrRefreshes} 次）…`
+          : passportRetries > 0 && loginPassportFailureOutput(outcome.output) && !loginTransientOutput(outcome.output, outcome.code, outcome.spawnError)
+            ? `官方登录接口暂时未通过验证，${Math.round(nextDelay / 1000) || 1} 秒后进行最后 1 次自动重试（原因：${formatCliFailureDetail(outcome.output, outcome.code, outcome.spawnError).slice(0, 80)}）…`
+            : transientRetries > 0 && loginTransientOutput(outcome.output, outcome.code, outcome.spawnError)
+              ? `本地登录服务正在启动或释放会话锁，自动重试获取二维码（第 ${transientRetries}/${maxTransientRetries} 次，已等待 ${elapsed}s）…`
+              : `正在等待豆包后台服务准备就绪（已等待 ${elapsed}s）…`
+        publishLogin({ state: 'starting', message, qrAsset: null, startedAt })
+        await sleepLoginBackoff(nextDelay, runId)
+        if (runId !== loginRunId) return
+        continue
+      }
+
       switchInProgress = false
       switchSourceUserId = null
       clearLoginQr()
-      const shortDetail = clean.slice(-200) || outcome.spawnError || `退出码 ${outcome.code ?? '?'}`
+      const shortDetail = formatCliFailureDetail(outcome.output, outcome.code, outcome.spawnError)
       publishLogin({
         state: lastExpired ? 'expired' : 'failed',
         message: lastExpired
-          ? `二维码多次过期未完成扫码（已自动换码 ${autoQrRefreshes} 次）。请准备好豆包 App 后点击“刷新二维码”获取新二维码。`
-          : `未能获取登录二维码（尝试 ${attempt} 次）：${shortDetail}。请点击“刷新二维码”重试，或在终端运行 doubao login 查看详情。`,
+          ? `二维码多次过期未完成扫码（已自动换码 ${autoQrRefreshes} 次）。请准备好豆包 App 后点击“刷新二维码”获取新二维码，或点击下方“在终端登录”。`
+          : lastPassportFailure
+            ? `官方登录服务拒绝了本次二维码登录（${shortDetail}）。通常是刚退出旧账号后官方登录接口暂时限流/风控（如 HTTP 403）或当前网络被拦截，并非面板卡死。已停止自动重试以免加重拦截：请等待 1–2 分钟后点击“刷新二维码”，或点击下方“在终端登录”用官方终端完成扫码（成功后此处会自动识别）。`
+            : `未能获取登录二维码（尝试 ${attempt} 次）：${shortDetail}。请点击“刷新二维码”重试，或点击下方“在终端登录”用官方终端完成登录。`,
         qrAsset: null,
         startedAt
       })
@@ -2275,6 +2343,124 @@ function startLoginInternal(forceRestart: boolean): DoubaoLoginState {
 
 async function startLogin(): Promise<DoubaoLoginState> {
   return startLoginInternal(false)
+}
+
+/**
+ * Fallback sign-in path: launch official `doubao login --qr=png` inside a real
+ * terminal window so the user gets native CLI prompts (and no passport 403
+ * browser-session constraints of an embedded stdio pipe). Meanwhile this worker
+ * polls `auth status` (every 3s, bounded to 3 minutes max, cancellable any time)
+ * and settles via finishLoginSuccess() once a verified new account appears.
+ */
+function openTerminalLogin(): DoubaoLoginState {
+  if (!existsSync(DOUBAO_EXE)) {
+    return publishLogin({ state: 'failed', message: `未找到官方豆包 CLI：${DOUBAO_EXE}`, qrAsset: null, startedAt: null })
+  }
+  // Preserve switch context before cancelling any embedded login child.
+  const prevSwitchSource = switchSourceUserId ?? lastAuthUserId
+  const wasSwitchFlow = switchInProgress || lastFlowAfterSwitch
+  const child = loginProcess
+  loginProcess = null
+  loginRunId++
+  const runId = loginRunId
+  switchInProgress = false
+  modelRefreshGeneration++
+  clearLoginTimers()
+  clearLoginQr()
+  if (child && child.exitCode === null) void killLoginChild(child)
+
+  switchSourceUserId = prevSwitchSource
+  lastFlowAfterSwitch = wasSwitchFlow
+
+  try {
+    if (IS_WIN) {
+      const scriptPath = join(tmpdir(), `doubao-acp-login-${process.pid}-${Date.now()}.cmd`)
+      const script = [
+        '@echo off',
+        'chcp 65001 >nul',
+        'title Doubao CLI Login',
+        'echo ============================================',
+        'echo   Doubao CLI QR Login',
+        'echo ============================================',
+        `"${DOUBAO_EXE}" login --qr=png`,
+        'echo.',
+        'echo [Done] Check the message above. You can close this window.',
+        'timeout /t 30 /nobreak >nul'
+      ].join('\r\n') + '\r\n'
+      writeFileSync(scriptPath, script, 'utf8')
+      const term = spawn('cmd.exe', ['/d', '/s', '/c', `start "DoubaoLogin" "${scriptPath}"`], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+        windowsVerbatimArguments: true
+      })
+      term.on('error', () => undefined)
+      term.unref()
+      const cleanupTimer = setTimeout(() => { try { rmSync(scriptPath, { force: true }) } catch { /* best effort */ } }, 90000)
+      cleanupTimer.unref?.()
+    } else if (IS_MAC) {
+      const safeExe = DOUBAO_EXE.replace(/"/g, '\\"')
+      const term = spawn('osascript', [
+        '-e', `tell application "Terminal" to do script "${safeExe} login --qr=png"`,
+        '-e', 'tell application "Terminal" to activate'
+      ], { detached: true, stdio: 'ignore' })
+      term.on('error', () => undefined)
+      term.unref()
+    } else {
+      const term = spawn('x-terminal-emulator', ['-e', DOUBAO_EXE, 'login', '--qr=png'], { detached: true, stdio: 'ignore' })
+      term.on('error', () => undefined)
+      term.unref()
+    }
+  } catch (error) {
+    switchSourceUserId = null
+    return publishLogin({
+      state: 'failed',
+      message: `无法自动打开系统终端（${error instanceof Error ? error.message : String(error)}）。请手动在终端运行 doubao login --qr=png 完成登录。`,
+      qrAsset: null,
+      startedAt: null
+    })
+  }
+
+  const startedAt = Date.now()
+  publishLogin({
+    state: 'starting',
+    message: '已打开官方终端登录窗口，请在该窗口中用豆包 App 扫码并确认。登录成功后此处会自动识别（本面板可正常操作，也可点击“取消登录”停止监测）。',
+    qrAsset: null,
+    startedAt
+  })
+
+  const timeoutMs = envMs('DOUBAO_ACP_TERMINAL_LOGIN_TIMEOUT_MS', 180000, 3000)
+  const deadline = startedAt + timeoutMs
+  const tick = async (): Promise<void> => {
+    if (runId !== loginRunId || loginState.state !== 'starting') return
+    let probeUserId: string | null = null
+    let probeOk = false
+    try {
+      const probe = await readAuth(false)
+      probeOk = probe.state === 'ok'
+      probeUserId = probe.userId ?? null
+    } catch { /* keep polling until deadline */ }
+    if (runId !== loginRunId || loginState.state !== 'starting') return
+    const bouncedOld = Boolean(switchSourceUserId && probeUserId && probeUserId === switchSourceUserId && lastFlowAfterSwitch)
+    if (probeOk && probeUserId && !bouncedOld) {
+      await finishLoginSuccess(runId, false).catch(() => undefined)
+      return
+    }
+    if (Date.now() >= deadline) {
+      switchSourceUserId = null
+      lastFlowAfterSwitch = false
+      publishLogin({
+        state: 'idle',
+        message: '终端登录监测已超时（3 分钟内未确认到新账号登录），已停止后台监测。若你已在终端看到“登录成功”，点击“刷新二维码”或重新打开面板即可自动同步；也可再次点击“在终端登录”。',
+        qrAsset: null,
+        startedAt: null
+      })
+      return
+    }
+    loginTimeout(3000, () => { void tick() })
+  }
+  loginTimeout(3000, () => { void tick() })
+  return loginState
 }
 
 async function switchAccount(): Promise<DoubaoLoginState> {
@@ -2407,6 +2593,9 @@ export const testHooks = {
   restorePersistedLoginState,
   stopLogin,
   switchAccount,
+  openTerminalLogin,
+  loginTransientOutput,
+  loginPassportFailureOutput,
   clearLoginQr,
   qrPathFromOutput,
   publishQr,
@@ -2438,6 +2627,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('doubao.login.start', async () => startLogin())
   orca.panels.handle('doubao.login.cancel', async () => stopLogin('cancelled', '已取消本次登录；未对现有已登录账号执行额外退出。'))
   orca.panels.handle('doubao.login.refresh', async () => startLoginInternal(true))
+  orca.panels.handle('doubao.login.terminal', async () => openTerminalLogin())
   orca.panels.handle('doubao.account.switch', async ({ confirmed }) => {
     if (confirmed !== true) throw new Error('换号必须由面板明确确认')
     return switchAccount()

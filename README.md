@@ -270,6 +270,36 @@ The tagged plugin source contains no binary or archive. CI builds and tests the
 Windows and macOS shims separately; the manual release workflow publishes both
 assets only after both jobs and their SHA-256 checks pass.
 
+## v0.4.6
+
+- Fix **"QR stable but scanning never logs in, keeps requesting / stuck"** (Item #199
+  on v0.4.5): official CLI 2.38.x logs `[Login] QR flow failed, phase=10 qr_error=1
+  net_error=0 http_status=403 passport_error=0` when passport rejects QR polling after
+  logout (a temporary risk-control / cooldown window), and exits with
+  `身份验证服务出错，请稍后重试` / `无法连接身份验证服务，请检查网络后重试`. The old
+  `loginTransientOutput` matched `身份验证服务` / `稍后重试` / generic `超时` and
+  `runLoginFlow` retried non-expired transient errors for up to **420 seconds** with
+  no attempt cap, clearing the QR and spinning "正在自动重试获取二维码" the whole time.
+- Split retry budgets strictly: genuine QR expiry/scan timeout keeps bounded
+  auto-replacement (default 3); local service warm-up / IPC / session-lock conflicts
+  (`conflict` exit 7, `登录会话正被其他...`, shared-service connect errors) retry at
+  most 6 times within a 90 s sub-budget; **passport/service rejections** (`身份验证服务`,
+  `登录服务暂时不可用`, `稍后重试`, HTTP 403) get **at most 1 polite retry**, then stop
+  immediately in `failed` with the real CLI error tail and clear guidance (never
+  `starting` forever, never clear-and-loop on a live scan). Cancellable backoff wakes
+  within 150 ms of cancel/refresh.
+- Stop orphan login processes and button lock-ups: Windows `killLoginChild` escalates
+  to `taskkill /T /F` after 700 ms so cancelling never leaves a hidden `login` polling
+  passport; panel `loginAction` and `switchAccount` have explicit `timeoutMs` plus a
+  hard ceiling timer that always releases `busy`; **取消登录** stays clickable while
+  other requests are in flight; manual QR refresh appears after 12 s instead of 30 s.
+- Add **在终端登录** (`doubao.login.terminal`): opens official `doubao login --qr=png`
+  in a real system terminal window (native CLI prompts, unaffected by embedded pipe
+  quirks) and polls verified `auth status` every 3 s (bounded to 3 minutes, cancellable)
+  to settle via `finishLoginSuccess` with model refresh and post-switch session fencing
+  only on a confirmed cross-account login. Also log each login attempt's exit code,
+  duration and sanitized CLI tail to plugin logs for field diagnosis.
+
 ## v0.4.5
 
 - Fix QR flashing twice then disappearing on development (`plugin dev`) plugins:

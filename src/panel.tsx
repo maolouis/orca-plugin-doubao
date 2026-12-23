@@ -52,18 +52,27 @@ function withdrawUsage(): void {
   set(usage, null)
 }
 
-async function loginAction(name: 'doubao.login.start' | 'doubao.login.cancel' | 'doubao.login.refresh'): Promise<void> {
+async function loginAction(name: 'doubao.login.start' | 'doubao.login.cancel' | 'doubao.login.refresh' | 'doubao.login.terminal'): Promise<void> {
   set(busy, name)
+  // Hard ceiling: even if the host request bridge never settles, buttons unlock.
+  const budgetMs = name === 'doubao.login.cancel' ? 10_000 : 20_000
+  let ceilingTimer: ReturnType<typeof setTimeout> | null = null
   try {
-    const next = await plugin.request(name)
-    set(login, next)
-    if (next.state === 'signed-in') {
+    const next = await Promise.race([
+      plugin.request(name, undefined, { timeoutMs: budgetMs }),
+      new Promise<never>((_, reject) => {
+        ceilingTimer = setTimeout(() => reject(new Error('面板请求超时，已自动解除按钮锁定；后台登录状态会自动同步。')), budgetMs + 1500)
+      })
+    ])
+    set(login, next as DoubaoLoginState)
+    if ((next as DoubaoLoginState).state === 'signed-in') {
       void refresh(false, true)
       void refreshUsage(true)
     }
   } catch (error) {
     set(message, error instanceof Error ? error.message : String(error))
   } finally {
+    if (ceilingTimer) clearTimeout(ceilingTimer)
     set(busy, null)
   }
 }
@@ -71,22 +80,29 @@ async function loginAction(name: 'doubao.login.start' | 'doubao.login.cancel' | 
 async function switchAccount(): Promise<void> {
   if (!read(confirmingSwitch)) {
     set(confirmingSwitch, true)
-    set(message, '再点一次确认换号：官方 logout 会中断当前豆包 CLI 任务并退出当前账号；随后自动生成新登录二维码。旧聊天不会迁移，请在成功后新建聊天。')
+    set(message, '再点一次确认换号：官方 logout 会退出本机豆包 CLI 账号并短暂中断当前所有豆包对话（含正在聊天的桥）；随后生成新登录二维码。旧聊天不会迁移，成功后请新建聊天。')
     return
   }
   set(confirmingSwitch, false)
   set(busy, 'switch')
   withdrawUsage()
   set(login, { state: 'starting', message: '正在退出旧账号并准备登录二维码…', qrAsset: null, startedAt: Date.now() })
-  set(message, '正在换号：后台会自动等待豆包登录服务恢复并生成二维码，无需重复点击；二维码出现后请在约 60 秒内用豆包 App 扫码。')
+  set(message, '正在换号：插件会自动等待登录服务就绪并生成二维码（如官方接口报错会自动停止并显示原因）。二维码出现后请在约 60 秒内用豆包 App 扫码。')
+  let switchCeiling: ReturnType<typeof setTimeout> | null = null
   try {
-    set(login, await plugin.request('doubao.account.switch', { confirmed: true }, { timeoutMs: 120_000 }))
+    set(login, await Promise.race([
+      plugin.request('doubao.account.switch', { confirmed: true }, { timeoutMs: 30_000 }),
+      new Promise<never>((_, reject) => {
+        switchCeiling = setTimeout(() => reject(new Error('换号请求响应超时，已解除按钮锁定。')), 31_500)
+      })
+    ]))
     // Do NOT call `doubao.status { force: true }` here: it spawns an online
     // `auth status` check right while logout is restarting the shared service,
     // worsening lock contention and flashing the header card.
   } catch (error) {
     set(message, `换号请求未完成：${error instanceof Error ? error.message : String(error)}。可在下方查看登录状态或点“登录 CLI”。`)
   } finally {
+    if (switchCeiling) clearTimeout(switchCeiling)
     set(busy, null)
   }
 }
@@ -611,7 +627,7 @@ export default function Panel() {
               ) : loginInfo?.state === 'starting' ? (
                 <Stack gap="xs">
                   <Spinner label={loginInfo.message} />
-                  {loginElapsed !== null ? <Text muted size="xs">已用时 {loginElapsed}s（后台服务重启恢复时会自动重试，二维码生成后自动显示，请勿重复点击）</Text> : null}
+                  {loginElapsed !== null ? <Text muted size="xs">已用时 {loginElapsed}s。若官方登录接口报错会自动停止并显示原因，不会无限重试；也可随时点击“取消登录”。</Text> : null}
                 </Stack>
               ) : loginInfo ? <Text muted size="xs">{loginInfo.message}</Text> : null}
               <Row gap="xs" wrap>
@@ -623,20 +639,23 @@ export default function Panel() {
                   登录 CLI
                 </Button>
                 {loginInfo?.state === 'starting' || loginInfo?.state === 'qr' ? (
-                  <Button variant="ghost" tone="danger" onPress={() => void loginAction('doubao.login.cancel')} disabled={b !== null}>
+                  <Button variant="ghost" tone="danger" onPress={() => void loginAction('doubao.login.cancel')} disabled={b === 'doubao.login.cancel'}>
                     取消登录
                   </Button>
                 ) : null}
-                {loginInfo && loginInfo.state !== 'idle' && (loginInfo.state !== 'starting' || (loginElapsed !== null && loginElapsed >= 30)) ? (
+                {loginInfo && loginInfo.state !== 'idle' && (loginInfo.state !== 'starting' || (loginElapsed !== null && loginElapsed >= 12)) ? (
                   <Button variant="ghost" icon="refresh" onPress={() => void loginAction('doubao.login.refresh')} disabled={b !== null}>
-                    {loginInfo.state === 'starting' ? '卡住了？重新获取二维码' : loginInfo.state === 'qr' ? '手动换新码' : '刷新二维码'}
+                    {loginInfo.state === 'starting' ? '重新获取二维码' : loginInfo.state === 'qr' ? '手动换新码' : '刷新二维码'}
                   </Button>
                 ) : null}
+                <Button variant="ghost" onPress={() => void loginAction('doubao.login.terminal')} disabled={b !== null}>
+                  在终端登录
+                </Button>
                 <Button variant="ghost" tone={switchConfirm ? 'danger' : undefined} onPress={() => void switchAccount()} disabled={b !== null || loginInfo?.state === 'starting'}>
                   {switchConfirm ? '确认退出并换号' : '引导换号'}
                 </Button>
               </Row>
-              <Text muted size="xs">换号仍需重新扫码；插件不保存、复制或导出登录凭据。取消登录不会退出一个已登录账号。</Text>
+              <Text muted size="xs">「在终端登录」会弹出官方命令行窗口扫码，插件自动识别登录结果（适合官方接口临时 403 限流时使用）；登录完成后若需换号请新建聊天。取消登录不会退出已登录账号。</Text>
             </Stack>
           </Card>
 

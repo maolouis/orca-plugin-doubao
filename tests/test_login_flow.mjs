@@ -323,6 +323,62 @@ try {
   process.env.FAKE_AUTH_USER_ID = '42'
   delete process.env.FAKE_AUTH_USER_FILE
 
+  // Regression for Item #199 (v0.4.5 field report "二维码稳定 但是扫码登录不了一直请求卡死"):
+  // official CLI exits non-zero quickly with "身份验证服务出错，请稍后重试" when passport
+  // returns HTTP 403 in QR flow (phase=10). This is a passport rejection, NOT a local
+  // service cold-start: it must do at most 1 polite retry, stop within seconds, surface
+  // the real CLI error, and never respawn login in the background afterwards.
+  assert.equal(testHooks.loginTransientOutput('身份验证服务出错，请稍后重试', 1), false)
+  assert.equal(testHooks.loginTransientOutput('无法连接身份验证服务，请检查网络后重试', 1), false)
+  assert.equal(testHooks.loginPassportFailureOutput('身份验证服务出错，请稍后重试'), true)
+  assert.equal(testHooks.loginTransientOutput('登录会话正被其他 CLI 进程使用', 1), true)
+  assert.equal(testHooks.loginTransientOutput('conflict: 正在切换账号，请稍后重试', 7), true)
+
+  const p403Counter = join(root, 'passport-403-counter.txt')
+  rmSync(p403Counter, { force: true })
+  rmSync(auth, { force: true })
+  process.env.FAKE_LOGIN_SCENARIO = 'passport_403_always'
+  process.env.FAKE_LOGIN_SCENARIO_FILE = p403Counter
+  process.env.FAKE_LOGIN_MODE = 'wait'
+  process.env.DOUBAO_ACP_LOGIN_RETRY_MS = '200'
+  const t403Start = Date.now()
+  await testHooks.startLogin()
+  const failed403 = await waitFor(['failed'], 8000)
+  const elapsed403 = Date.now() - t403Start
+  assert.equal(failed403.state, 'failed', `expected failed for persistent passport 403, got ${failed403.state}: ${failed403.message}`)
+  assert.ok(failed403.message.includes('身份验证服务出错'), `message must surface real CLI error, got: ${failed403.message}`)
+  assert.ok(failed403.message.includes('已停止自动重试'), `message must state auto-retry stopped, got: ${failed403.message}`)
+  assert.ok(!/仍在恢复/.test(failed403.message), `must not claim background service is still recovering: ${failed403.message}`)
+  assert.ok(elapsed403 < 7000, `passport 403 must stop within seconds, took ${elapsed403}ms`)
+  assert.equal(Number(readFileSync(p403Counter, 'utf8').trim()), 2, 'exactly 1 initial attempt + 1 passport retry = 2 CLI spawns')
+  await new Promise((r) => setTimeout(r, 1500))
+  assert.equal(Number(readFileSync(p403Counter, 'utf8').trim()), 2, 'no background login respawns after passport 403 failure')
+  assert.equal(testHooks.loginState().state, 'failed', 'state stays failed, never flips back to starting')
+  delete process.env.FAKE_LOGIN_SCENARIO
+  delete process.env.FAKE_LOGIN_SCENARIO_FILE
+  rmSync(p403Counter, { force: true })
+  process.env.DOUBAO_ACP_LOGIN_RETRY_MS = '60'
+
+  // A single transient passport hiccup gets 1 polite retry and then stays on the live QR.
+  const p403OnceCounter = join(root, 'passport-403-once-counter.txt')
+  rmSync(p403OnceCounter, { force: true })
+  rmSync(auth, { force: true })
+  process.env.FAKE_LOGIN_SCENARIO = 'passport_403_once'
+  process.env.FAKE_LOGIN_SCENARIO_FILE = p403OnceCounter
+  process.env.FAKE_LOGIN_MODE = 'wait'
+  await testHooks.startLogin()
+  const recoveredQr = await waitFor(['qr'], 8000)
+  assert.equal(recoveredQr.state, 'qr')
+  assert.ok(recoveredQr.qrAsset && existsSync(resolve(recoveredQr.qrAsset)))
+  assert.equal(Number(readFileSync(p403OnceCounter, 'utf8').trim()), 2, 'one retry after transient passport 403 then real QR')
+  await testHooks.stopLogin('cancelled', 'passport_403_once regression done')
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(testHooks.loginState().state, 'cancelled', 'state stays cancelled after stopping recovered QR')
+  assert.equal(Number(readFileSync(p403OnceCounter, 'utf8').trim()), 2, 'no new login attempts after cancel')
+  delete process.env.FAKE_LOGIN_SCENARIO
+  delete process.env.FAKE_LOGIN_SCENARIO_FILE
+  rmSync(p403OnceCounter, { force: true })
+
   // D) Persisted loginState recovery across worker reload: fresh live QR files
   // restore as `qr`; missing PNG files or interrupted `starting` never stick or
   // display dead QRs.
