@@ -364,7 +364,9 @@ static char *gRecPrompt = NULL;
 #define REC_LOAD_ID  "9960001"
 #define REC_RETRY_ID "9960002"
 static int gSynthetic = 0;
-static volatile LONG gSyntheticConfigReply = 0;
+static volatile LONG gModelSyncReply = 0;
+static volatile LONG gEffortSyncReply = 0;
+static volatile LONG gModeSyncReply = 0;
 static path_char gLogDir[PATH_CAP] = {0};
 
 /* Effort value written by the panel (auto = leave it alone). Re-read before
@@ -919,6 +921,7 @@ static void remember_model(const char *id) {
 }
 
 static void json_escape(const char *in, char *out, size_t cap);
+static void json_id_literal(const char *idVal, char *out, size_t cap);
 
 /* Persist the user's chosen model into both the last-model marker and the
    current account snapshot so other shims and worker refreshes stay in sync. */
@@ -1342,10 +1345,10 @@ static void apply_model(void) {
              "{\"jsonrpc\":\"2.0\",\"id\":\"shim-m-%d\",\"method\":\"session/set_config_option\","
              "\"params\":{\"configId\":\"model\",\"sessionId\":\"%s\",\"value\":\"%s\"}}",
              gSynthetic, gSessionId, gCurrentModel);
-    InterlockedExchange(&gSyntheticConfigReply, 0);
+    InterlockedExchange(&gModelSyncReply, 0);
     enqueue_line(forward);
     for (int i = 0; i < 150; i++) {
-        if (InterlockedCompareExchange(&gSyntheticConfigReply, 1, 1) == 1) break;
+        if (InterlockedCompareExchange(&gModelSyncReply, 1, 1) == 1) break;
         plat_sleep_ms(10);
     }
     char msg[160];
@@ -1389,11 +1392,11 @@ static void apply_effort(void) {
              "\"params\":{\"configId\":\"effort\",\"sessionId\":\"%s\",\"value\":\"%s\"}}",
              gSynthetic, gSessionId, target);
     copy_bounded(gLastSynthEffort, sizeof(gLastSynthEffort), target);
-    InterlockedExchange(&gSyntheticConfigReply, 0);
+    InterlockedExchange(&gEffortSyncReply, 0);
     enqueue_line(forward);
     /* 等豆包把档位真正切过去再放 prompt，否则会被判 session busy */
     for (int i = 0; i < 150; i++) {
-        if (InterlockedCompareExchange(&gSyntheticConfigReply, 1, 1) == 1) break;
+        if (InterlockedCompareExchange(&gEffortSyncReply, 1, 1) == 1) break;
         plat_sleep_ms(10);
     }
     char msg[64];
@@ -1510,14 +1513,15 @@ static void out_line(const char *line) {
 }
 
 static void send_error(const char *id, const char *message) {
-    char esc[1024], line[1600];
+    char esc[1024], idLit[256], line[1800];
     json_escape(message, esc, sizeof(esc));
+    json_id_literal(id, idLit, sizeof(idLit));
     /* -32603 (internal error), never -32000: ACP reserves -32000 for
        "authentication required", and Orca turns that into "Kimi isn't signed
        in" with Sign in buttons even when the real cause is a timeout. */
     snprintf(line, sizeof(line),
              "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32603,\"message\":\"%s\"}}",
-             id, esc);
+             idLit, esc);
     out_line(line);
     plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", line); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
 }
@@ -1852,21 +1856,116 @@ static void fail_all_pending(const char *message) {
     }
 }
 
-/* Pull the "id" of an outgoing request. Handles numbers and strings. */
+/* Extract the TOP-LEVEL "id" member of a JSON-RPC object into out as unquoted
+   content (string escapes decoded; numbers copied verbatim).
+   Returns 0 and sets out[0] = 0 when the line is a notification (no top-level
+   id) or has "id": null. Never inspects nested ids inside params/result/error/
+   update/content. */
 static int request_id(const char *line, char *out, size_t cap) {
-    const char *p = strstr(line, "\"id\":");
-    if (!p) return 0;
-    p += 5;
-    while (*p == ' ') p++;
-    int quoted = (*p == '"');
-    if (quoted) p++;
-    size_t i = 0;
-    while (p[i] && ((quoted && p[i] != '"') || (!quoted && p[i] != ',' && p[i] != '}')) && i < cap - 1) {
-        out[i] = p[i];
-        i++;
+    if (out && cap) out[0] = 0;
+    if (!line || !out || cap == 0) return 0;
+    const char *p = line;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '{') return 0;
+    p++;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (*p == '}' || !*p) break;
+        if (*p != '"') return 0;
+        const char *ks = p + 1;
+        const char *ke = ks;
+        while (*ke && *ke != '"') { if (*ke == '\\' && ke[1]) ke++; ke++; }
+        if (!*ke) return 0;
+        size_t klen = (size_t)(ke - ks);
+        p = ke + 1;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != ':') return 0;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+
+        if (klen == 2 && ks[0] == 'i' && ks[1] == 'd') {
+            if (*p == '"') {
+                const char *s = p + 1;
+                const char *e = s;
+                while (*e && *e != '"') { if (*e == '\\' && e[1]) e++; e++; }
+                if (!*e) return 0;
+                size_t o = 0;
+                for (const char *q = s; q < e && o + 1 < cap; q++) {
+                    if (*q == '\\' && q + 1 < e) {
+                        q++;
+                        char c = *q;
+                        if (c == 'n') out[o++] = '\n';
+                        else if (c == 'r') out[o++] = '\r';
+                        else if (c == 't') out[o++] = '\t';
+                        else out[o++] = c;
+                    } else {
+                        out[o++] = *q;
+                    }
+                }
+                out[o] = 0;
+                return o > 0 ? 1 : 0;
+            }
+            const char *e = p;
+            while (*e && *e != ',' && *e != '}' && *e != ' ' && *e != '\t' && *e != '\r' && *e != '\n') e++;
+            size_t n = (size_t)(e - p);
+            if (n == 4 && memcmp(p, "null", 4) == 0) return 0;
+            size_t copy = n < cap - 1 ? n : cap - 1;
+            memcpy(out, p, copy);
+            out[copy] = 0;
+            return copy > 0 ? 1 : 0;
+        }
+
+        /* Not "id": skip this value without descending into nested objects. */
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
+            if (*p) p++;
+        } else if (*p == '{' || *p == '[') {
+            char open = *p++;
+            char close = (open == '{') ? '}' : ']';
+            int d = 1;
+            while (*p && d > 0) {
+                if (*p == '"') {
+                    p++;
+                    while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
+                    if (*p) p++;
+                    continue;
+                }
+                if (*p == open) d++;
+                else if (*p == close) d--;
+                p++;
+            }
+        } else {
+            while (*p && *p != ',' && *p != '}') p++;
+        }
     }
-    out[i] = 0;
-    return i > 0;
+    return 0;
+}
+
+/* Convert the unquoted id content returned by request_id back into a valid
+   JSON literal (bare number for numeric ids, JSON string for string ids). */
+static void json_id_literal(const char *idVal, char *out, size_t cap) {
+    if (!cap) return;
+    size_t n = 0;
+    if (!idVal || !idVal[0]) {
+        if (cap > 4) { memcpy(out, "null", 5); return; }
+        out[0] = 0; return;
+    }
+    char *end = NULL;
+    if ((idVal[0] >= '0' && idVal[0] <= '9') || idVal[0] == '-') {
+        (void)strtod(idVal, &end);
+        if (end && *end == 0 && end != idVal) {
+            for (; idVal[n] && n + 1 < cap; n++) out[n] = idVal[n];
+            out[n] = 0;
+            return;
+        }
+    }
+    char esc[512];
+    json_escape(idVal, esc, sizeof(esc));
+    if (n + 1 < cap) out[n++] = '"';
+    for (size_t i = 0; esc[i] && n + 2 < cap; i++) out[n++] = esc[i];
+    if (n + 1 < cap) out[n++] = '"';
+    out[n] = 0;
 }
 
 /* ---------- writes to the child ---------- */
@@ -2012,19 +2111,21 @@ static int handle_orca_line(char *line) {
                  "{\"jsonrpc\":\"2.0\",\"id\":\"shim-mode-%d\",\"method\":\"session/set_mode\","
                  "\"params\":{\"sessionId\":\"%s\",\"modeId\":\"%s\"}}",
                  gSynthetic, sid[0] ? sid : gSessionId, mode);
-        InterlockedExchange(&gSyntheticConfigReply, 0);
+        InterlockedExchange(&gModeSyncReply, 0);
         enqueue_line(forward);
         /* Answer Orca only after Doubao really switched the mode; replying first
            makes the very next prompt land as "session busy". */
         for (int i = 0; i < 200; i++) {
-            if (InterlockedCompareExchange(&gSyntheticConfigReply, 1, 1) == 1) break;
+            if (InterlockedCompareExchange(&gModeSyncReply, 1, 1) == 1) break;
             plat_sleep_ms(10);
         }
 
         char replyConfig[9000];
         config_snapshot_with_modes(replyConfig, sizeof(replyConfig));
         const char *replyId = id[0] ? id : "3";
-        size_t replyCap = strlen(replyId) + strlen(replyConfig) + 64;
+        char replyIdLit[256];
+        json_id_literal(replyId, replyIdLit, sizeof(replyIdLit));
+        size_t replyCap = strlen(replyIdLit) + strlen(replyConfig) + 64;
         char *reply = (char *)malloc(replyCap);
         if (!reply) {
             send_error(replyId, "shim could not allocate a configuration response");
@@ -2033,7 +2134,7 @@ static int handle_orca_line(char *line) {
         }
         snprintf(reply, replyCap,
                  "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
-                 replyId, replyConfig);
+                 replyIdLit, replyConfig);
         out_line(reply);
         plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
         free(reply);
@@ -2635,17 +2736,23 @@ static const char *permission_option(const char *line, const char *kind, char *o
 }
 
 /* Replace the top-level "id":<token> value in a JSON-RPC line (in place). */
-static void recover_set_id(char *line, const char *newId) {
-    char *p = strstr(line, "\"id\":");
+static void recover_set_id(char *line, const char *newIdVal) {
+    char lit[256];
+    json_id_literal(newIdVal, lit, sizeof(lit));
+    const char *litVal = lit;
+    char *p = strstr(line, "\"id\"");
     if (!p) return;
-    char *v = p + 5;
+    char *col = p + 4;
+    while (*col == ' ' || *col == '\t') col++;
+    if (*col != ':') return;
+    char *v = col + 1;
     while (*v == ' ' || *v == '\t') v++;
     char *e = v;
     if (*e == '"') { e++; while (*e && *e != '"') { if (*e == '\\' && e[1]) e++; e++; } if (*e) e++; }
     else { while (*e && *e != ',' && *e != '}' && *e != ' ' && *e != '\t') e++; }
     size_t tail = strlen(e);
-    memmove(v + strlen(newId), e, tail + 1);
-    memcpy(v, newId, strlen(newId));
+    memmove(v + strlen(litVal), e, tail + 1);
+    memcpy(v, litVal, strlen(litVal));
 }
 
 static void recover_reset(void) {
@@ -2655,19 +2762,21 @@ static void recover_reset(void) {
 
 static void handle_child_line(char *line) {
     tick_store(&gLastChildTick, plat_now_ms());
-    char id[64];
-    if (request_id(line, id, sizeof(id))) pending_done(id);
+    char id[64] = "";
+    int hasId = request_id(line, id, sizeof(id));
+    if (hasId) pending_done(id);
     /* Consume the tracked request kind once per reply (1/2 = model, 3 = delete). */
     char requestedModel[MODEL_ID_LEN] = "";
-    int reqKind = id[0] ? model_req_take(id, requestedModel, sizeof(requestedModel)) : 0;
+    int reqKind = hasId && id[0] ? model_req_take(id, requestedModel, sizeof(requestedModel)) : 0;
 
     /* ---- transparent prompt recovery (see globals) ---- */
-    if (gRecStage == 1 && strcmp(id, REC_LOAD_ID) == 0) {
+    if (hasId && gRecStage == 1 && strcmp(id, REC_LOAD_ID) == 0) {
         if (strstr(line, "\"error\"")) {
-            char err[256];
+            char err[1024], recLit[256];
+            json_id_literal(gRecOrcaId, recLit, sizeof(recLit));
             snprintf(err, sizeof(err),
                      "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32002,\"message\":\"Resource not found\",\"data\":{\"sessionId\":\"%s\"}}}",
-                     gRecOrcaId, gRecSid);
+                     recLit, gRecSid);
             out_line(err);
             plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", err); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
             note("RECOVER reload failed; forwarded sessionNotFound");
@@ -2680,14 +2789,14 @@ static void handle_child_line(char *line) {
         note("RECOVER session reloaded; retrying prompt");
         return;
     }
-    if (gRecStage == 2 && strcmp(id, REC_RETRY_ID) == 0) {
+    if (hasId && gRecStage == 2 && strcmp(id, REC_RETRY_ID) == 0) {
         recover_set_id(line, gRecOrcaId);
         snprintf(id, sizeof(id), "%s", gRecOrcaId);
         note("RECOVER retry reply -> Orca");
         recover_reset();
         /* fall through: forward the (re-id'd) reply normally */
     }
-    if (gRecStage == 0 && strstr(line, "\"error\"") && strstr(line, "-32002") &&
+    if (hasId && gRecStage == 0 && strstr(line, "\"error\"") && strstr(line, "-32002") &&
         id[0] && gLastPromptLine && strcmp(id, gLastPromptId) == 0) {
         char sid[128] = "";
         json_string(line, "sessionId", sid, sizeof(sid));
@@ -2710,9 +2819,10 @@ static void handle_child_line(char *line) {
     }
 
     /* Unpatched CLI has no session/delete: answer {} so Orca's probe works. */
-    if (reqKind == 3 && strstr(line, "\"error\"") && strstr(line, "-32601")) {
-        char reply[128];
-        snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
+    if (hasId && reqKind == 3 && strstr(line, "\"error\"") && strstr(line, "-32601")) {
+        char reply[512], idLit[256];
+        json_id_literal(id, idLit, sizeof(idLit));
+        snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", idLit);
         out_line(reply);
         plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
         note("CLI has no session/delete; shim answered {}");
@@ -2727,7 +2837,8 @@ static void handle_child_line(char *line) {
         (reqKind == 1 || reqKind == 2)) {
         int kind = reqKind;
         if (kind) {
-            char reply[9000];
+            char reply[9000], idLit[256];
+            json_id_literal(id, idLit, sizeof(idLit));
             if (kind == 1) {
                 char cfgSnap[sizeof(gConfigOptions)];
                 plat_lock_enter(&gStateLock);
@@ -2735,9 +2846,9 @@ static void handle_child_line(char *line) {
                 plat_lock_leave(&gStateLock);
                 snprintf(reply, sizeof(reply),
                          "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
-                         id, cfgSnap);
+                         idLit, cfgSnap);
             } else {
-                snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
+                snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", idLit);
             }
             out_line(reply);
             plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
@@ -2800,7 +2911,7 @@ static void handle_child_line(char *line) {
         }
     }
 
-    if (strstr(line, "\"id\":998")) {
+    if (hasId && strcmp(id, "9980001") == 0) {
         if (InterlockedExchange(&gChildInitializing, 0) == 1) {
             char msg[160];
             snprintf(msg, sizeof(msg), "WATCHDOG restarted child initialized: %.120s", line);
@@ -2814,8 +2925,8 @@ static void handle_child_line(char *line) {
         InterlockedExchange(&gChildReady, 1);
         return;
     }
-    if (strncmp(id, "shim-m-", 7) == 0) {
-        InterlockedExchange(&gSyntheticConfigReply, 1);
+    if (hasId && strncmp(id, "shim-m-", 7) == 0) {
+        InterlockedExchange(&gModelSyncReply, 1);
         if (!strstr(line, "\"error\"")) {
             capture_config_options(line);
             if (gCurrentModel[0]) set_config_model_value(gCurrentModel);
@@ -2836,8 +2947,8 @@ static void handle_child_line(char *line) {
         }
         return;
     }
-    if (strncmp(id, "shim-e-", 7) == 0) {
-        InterlockedExchange(&gSyntheticConfigReply, 1);
+    if (hasId && strncmp(id, "shim-e-", 7) == 0) {
+        InterlockedExchange(&gEffortSyncReply, 1);
         { char msg[256]; snprintf(msg, sizeof(msg), "effort reply: %.200s", line); note(msg); }
         if (!strstr(line, "\"error\"")) {
             capture_config_options(line);
@@ -2856,8 +2967,8 @@ static void handle_child_line(char *line) {
         }
         return;
     }
-    if (strncmp(id, "shim-mode-", 10) == 0) {
-        InterlockedExchange(&gSyntheticConfigReply, 1);
+    if (hasId && strncmp(id, "shim-mode-", 10) == 0) {
+        InterlockedExchange(&gModeSyncReply, 1);
         { char msg[256]; snprintf(msg, sizeof(msg), "mode reply: %.200s", line); note(msg); }
         /* Mode changes have no configOptions and must not publish a stale update:
            the direct set_config_option reply to Orca already carries mode entries. */
@@ -2876,10 +2987,11 @@ static void handle_child_line(char *line) {
             if (!opt) opt = permission_option(line, "allow_once", optBuf, sizeof(optBuf));
             if (!opt) opt = permission_option(line, NULL, optBuf, sizeof(optBuf));
             if (rid[0] && opt) {
-                char reply[192];
+                char reply[512], ridLit[256];
+                json_id_literal(rid, ridLit, sizeof(ridLit));
                 snprintf(reply, sizeof(reply),
                          "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"%s\"}}}",
-                         rid, opt);
+                         ridLit, opt);
                 enqueue_line(reply);
                 plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim auto-allowed] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
                 note("WATCHDOG auto-allowed permission request");
