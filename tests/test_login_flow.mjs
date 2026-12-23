@@ -28,7 +28,8 @@ process.env.DOUBAO_ACP_LOGIN_SCAN_MS = '6000'
 process.env.DOUBAO_ACP_LOGIN_BUDGET_MS = '45000'
 process.env.DOUBAO_ACP_AUTH_TIMEOUT_MS = '5000'
 
-const { testHooks } = await import('../src/worker.ts')
+const workerModule = await import('../src/worker.ts')
+const { testHooks } = workerModule
 
 async function waitFor(states, timeout = 5000) {
   const deadline = Date.now() + timeout
@@ -67,7 +68,8 @@ try {
   assert.equal(authState.userId, '42', JSON.stringify(authState))
 
   await testHooks.switchAccount()
-  await waitFor(['signed-in'])
+  const earlySwitch = await waitFor(['signed-in', 'failed'], 25000)
+  assert.equal(earlySwitch.state, 'signed-in', earlySwitch.message)
 
   await begin('wait')
   const cancelled = await testHooks.stopLogin('cancelled', 'test cancellation')
@@ -336,7 +338,78 @@ try {
   assert.equal(deadQrRecovered.state, 'expired', 'missing QR image on disk must never restore as a dead qr state')
   assert.ok(!existsSync(resolve(deadQrRecovered.qrAsset ?? '')) || deadQrRecovered.qrAsset === null)
 
-  console.log('login QR format/IO retry, unique assets, transient retry, stale-ok switch, backoff cancel, real-string classification, real-lock retry, skip redundant logout, auto QR expiry refresh, preserved-session handling, auto-relogout on session restore, no-fence-before-QR, cross-account fence+model after scan, manual QR refresh switch semantics, loginState persistence recovery, and failure simulations passed')
+  // E) Simulate Orca's dev-watcher plugin-host reload WHILE a switch QR is on screen
+  // (v0.4.4 field bug: QR flashed twice then vanished because deactivate killed the
+  // login child, deleted the PNG, and the next activate restored a dead 'expired').
+  await testHooks.stopLogin('cancelled', 'prepare reload regression')
+  testHooks.clearLoginQr()
+  writeFileSync(auth, 'fake', 'utf8')
+  writeFileSync(userFile, '555', 'utf8')
+  process.env.FAKE_AUTH_USER_FILE = userFile
+  process.env.FAKE_AUTH_USER_ID = '555'
+  await testHooks.checkActiveIdentity() // sets lastAuthUserId = '555' (old account)
+  rmSync(generationFile, { force: true })
+  process.env.FAKE_LOGIN_MODE = 'wait'
+  await testHooks.switchAccount() // logs out 555 -> real QR
+  const liveSwitchQr = await waitFor(['qr'], 20000)
+  assert.equal(liveSwitchQr.state, 'qr')
+  const liveQrFile = resolve(liveSwitchQr.qrAsset)
+  assert.ok(existsSync(liveQrFile), 'switch QR png written on disk')
+  assert.ok(!existsSync(generationFile), 'no session fence before QR / reload')
+
+  // Host fires deactivate() on reload: live QR PNG must NOT be deleted and disk state must stay `qr`.
+  await workerModule.deactivate()
+  assert.ok(existsSync(liveQrFile), 'deactivate must NOT delete the live QR PNG on reload')
+  const persistedOnUnload = JSON.parse(readFileSync(loginStateFile, 'utf8'))
+  assert.equal(persistedOnUnload.state, 'qr', 'deactivate must NOT overwrite persisted qr state with idle/expired')
+  assert.equal(persistedOnUnload.afterSwitch, true, 'persisted QR keeps switch semantics (afterSwitch=true)')
+  assert.equal(testHooks.loginState().state, 'qr', 'in-memory loginState stays qr across deactivate')
+  await testHooks.stopLogin('cancelled', 'clean up surviving child from simulated old host')
+
+  // Simulate a brand-new worker instance restoring from disk: loginProcess is null here.
+  // Model logout cold-start taking 200s BEFORE the QR was issued (qrIssuedAt is fresh).
+  const freshPng = testHooks.publishQr(source)
+  const nowMs = Date.now()
+  writeFileSync(loginStateFile, JSON.stringify({
+    state: 'qr', message: '【换号登录】扫码中', qrAsset: freshPng, startedAt: nowMs - 200000,
+    afterSwitch: true, switchSourceUserId: '555', qrIssuedAt: nowMs
+  }), 'utf8')
+  const restoredLive = testHooks.restorePersistedLoginState()
+  assert.equal(restoredLive.state, 'qr', `live switch QR must restore as qr even 200s after flow start (got ${restoredLive.state}: ${restoredLive.message})`)
+  assert.equal(restoredLive.qrAsset, freshPng)
+
+  // Old account (555) bounces back into logged-in before user scans: must NOT settle as switch success!
+  writeFileSync(auth, 'fake', 'utf8')
+  writeFileSync(userFile, '555', 'utf8')
+  await testHooks.checkActiveIdentity()
+  assert.equal(testHooks.loginState().state, 'qr', 'old account bounce-back must NOT settle an orphan switch QR as signed-in')
+
+  // Phone scans NEW account (666): identity probe settles as switch success for 666 and fences AFTER success.
+  writeFileSync(userFile, '666', 'utf8')
+  process.env.FAKE_AUTH_USER_ID = '666'
+  await testHooks.checkActiveIdentity()
+  assert.equal(testHooks.loginState().state, 'signed-in', `orphan switch QR should settle after new account login: ${testHooks.loginState().message}`)
+  assert.ok(testHooks.loginState().message.includes('换号成功') && testHooks.loginState().message.includes('666'), `expected cross-account switch message for 666: ${testHooks.loginState().message}`)
+  const genDeadline2 = Date.now() + 5000
+  while (!existsSync(generationFile) && Date.now() < genDeadline2) {
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  assert.ok(existsSync(generationFile), 'cross-account switch after reload must fence old sessions only AFTER success')
+  const snapAfterReload = await testHooks.readAccountModelState()
+  assert.ok(snapAfterReload && snapAfterReload.userId === '666', `model snapshot after reload must target new account 666: ${JSON.stringify(snapAfterReload)}`)
+
+  // Truly aged QR (issued 200s ago, not just a slow logout flow) must expire cleanly on restore.
+  const oldPng = testHooks.publishQr(source)
+  writeFileSync(loginStateFile, JSON.stringify({
+    state: 'qr', message: 'old qr', qrAsset: oldPng, startedAt: Date.now() - 250000,
+    afterSwitch: false, qrIssuedAt: Date.now() - 200000
+  }), 'utf8')
+  assert.equal(testHooks.restorePersistedLoginState().state, 'expired', 'a QR older than TTL must restore as expired, never as a dead code')
+
+  delete process.env.FAKE_AUTH_USER_FILE
+  process.env.FAKE_AUTH_USER_ID = '42'
+
+  console.log('login QR format/IO retry, unique assets, transient retry, stale-ok switch, backoff cancel, real-string classification, real-lock retry, skip redundant logout, auto QR expiry refresh, preserved-session handling, auto-relogout on session restore, no-fence-before-QR, cross-account fence+model after scan, manual QR refresh switch semantics, loginState persistence recovery, reload-survives-QR-and-no-old-account-settle, and failure simulations passed')
 } finally {
   try { await testHooks.stopLogin('cancelled', 'test cleanup') } catch {}
   testHooks.clearLoginQr()
