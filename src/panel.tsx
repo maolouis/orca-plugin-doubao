@@ -468,13 +468,12 @@ export default function Panel() {
             ) : !u.ok ? (
               <Stack gap="xs">
                 <Text muted size="xs">{u.error}</Text>
-                <Text muted size="xs">{u.officialPath}</Text>
                 <Row gap="xs" wrap>
-                  <Button variant="ghost" icon="refresh" onPress={() => void refreshUsage(true)}>
-                    重试
+                  <Button onPress={() => void openOfficialUsage()} disabled={b !== null}>
+                    在官方页面查看额度（免 Cookie）
                   </Button>
-                  <Button variant="ghost" onPress={() => void openOfficialUsage()}>
-                    打开豆包官方页面
+                  <Button variant="ghost" icon="refresh" onPress={() => void refreshUsage(true)} disabled={b !== null}>
+                    刷新面板额度
                   </Button>
                 </Row>
               </Stack>
@@ -558,14 +557,14 @@ export default function Panel() {
               </Stack>
             )}
             <Collapsible
-              title="更新额度授权 Cookie"
-              description="换号后提示额度授权属于旧账号时使用"
+              title="可选：面板内自动显示额度"
+              description="不配置也可点上方按钮在官方页面免 Cookie 查看"
               open={cookieEditorOpen}
               onChange={(open) => set(cookieOpen, open)}
             >
               <Stack gap="xs">
                 <Text muted size="xs">
-                  请在浏览器登录与上方“当前用户 ID”一致的豆包账号（www.doubao.com），从开发者工具请求头复制 Cookie 粘贴到下方。插件只向豆包官方账号接口核对 user_id 是否一致，仅写入插件自有授权文件，不读取或改动 CLI 凭据。
+                  官方 CLI 目前没有免 Cookie 的额度查询接口。嫌复制 Cookie 麻烦的话无需填写，直接用上方「在官方页面查看额度（免 Cookie）」即可。若要面板内自动显示额度数字，可在浏览器登录与当前 CLI 用户 ID 一致的豆包账号（www.doubao.com），从开发者工具请求头复制一次 Cookie 粘贴到下方（插件仅核对 user_id 一致，不读取或改动 CLI 凭据）。
                 </Text>
                 <Input
                   label="网页 Cookie"
@@ -655,7 +654,7 @@ export default function Panel() {
                   {switchConfirm ? '确认退出并换号' : '引导换号'}
                 </Button>
               </Row>
-              <Text muted size="xs">「在终端登录」会弹出官方命令行窗口扫码，插件自动识别登录结果（适合官方接口临时 403 限流时使用）；登录完成后若需换号请新建聊天。取消登录不会退出已登录账号。</Text>
+              <Text muted size="xs">「在终端登录」会弹出系统终端窗口直接显示字符二维码（--qr=full），可直接查看官方报错，也可在窗口内按 Ctrl+C 优雅取消，插件每 3 秒自动识别登录结果。注意终端与面板调用同一官方接口，遇到 403 限流冷却时同样需稍候片刻再扫码；终端模式的优势是原生二维码直显与 Ctrl+C 优雅取消。登录完成后若需换号请新建聊天。</Text>
             </Stack>
           </Card>
 

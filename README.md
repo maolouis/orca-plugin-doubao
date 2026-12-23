@@ -182,11 +182,14 @@ and any in-flight response from before a switch is discarded.
 
 After switching to a different CLI account, the old web authorization naturally
 belongs to the previous account and is refused rather than replayed across
-accounts. To bind web quota for the current account, open **更新额度授权 Cookie**
-in the panel, sign in to `doubao.com` in a browser under the same user ID as the
-CLI, paste the cookie (a `Cookie: ...` header line is accepted), and click save.
-The plugin checks `user_id` with the official endpoint first and writes the
-plugin-owned file only on a match.
+accounts. **You never need to paste or verify a Cookie to check quota.** The
+usage card leads with **在官方页面查看额度（免 Cookie）**, which opens the official
+page directly so you can read the current account's quota in your already
+signed-in browser or client (verify the page account matches the CLI user ID).
+In-panel numeric quota sync via Cookie is strictly optional and tucked inside
+the collapsed **可选：面板内自动显示额度** section; nothing pops it open or nags
+you after an account switch. The plugin checks `user_id` with the official
+endpoint first and writes the plugin-owned file only on a match.
 
 Verified cookies that you explicitly saved are also archived per `user_id`
 under plugin-owned `usage-accounts/<userId>.json` (mode 0600, removed by cleanup).
@@ -293,12 +296,21 @@ assets only after both jobs and their SHA-256 checks pass.
   passport; panel `loginAction` and `switchAccount` have explicit `timeoutMs` plus a
   hard ceiling timer that always releases `busy`; **取消登录** stays clickable while
   other requests are in flight; manual QR refresh appears after 12 s instead of 30 s.
-- Add **在终端登录** (`doubao.login.terminal`): opens official `doubao login --qr=png`
-  in a real system terminal window (native CLI prompts, unaffected by embedded pipe
-  quirks) and polls verified `auth status` every 3 s (bounded to 3 minutes, cancellable)
-  to settle via `finishLoginSuccess` with model refresh and post-switch session fencing
-  only on a confirmed cross-account login. Also log each login attempt's exit code,
-  duration and sanitized CLI tail to plugin logs for field diagnosis.
+- Cookie-free quota by default: the usage card no longer pushes Cookie binding
+  or long cross-account Cookie warnings. **在官方页面查看额度（免 Cookie）** opens
+  the official page directly, previously verified per-account bindings still
+  restore silently when switching back, and manual Cookie sync moves to the
+  collapsed **可选：面板内自动显示额度** section. Cross-account numbers remain
+  strictly refused (`state: unavailable`) to prevent cross-account leakage.
+- Add **在终端登录** (`doubao.login.terminal`): opens official `doubao login --qr=full`
+  in a real system terminal window so the character QR renders directly in the
+  terminal, CLI errors are visible verbatim, and Ctrl+C triggers the official
+  graceful-cancel hook. It does **not** claim to bypass passport 403 (same
+  official endpoint), and polls verified `auth status` every 3 s (bounded to
+  3 minutes, cancellable) to settle via `finishLoginSuccess` with model refresh
+  and post-switch session fencing only on a confirmed cross-account login. Also
+  log each login attempt's exit code, duration and sanitized CLI tail to plugin
+  logs for field diagnosis.
 
 ## v0.4.5
 

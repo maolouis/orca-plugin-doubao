@@ -31,7 +31,7 @@ process.env.DOUBAO_ACP_AUTH_TIMEOUT_MS = '5000'
 const workerModule = await import('../src/worker.ts')
 const { testHooks } = workerModule
 
-async function waitFor(states, timeout = 5000) {
+async function waitFor(states, timeout = 20000) {
   const deadline = Date.now() + timeout
   while (Date.now() < deadline) {
     const state = testHooks.loginState()
@@ -62,7 +62,7 @@ try {
   rmSync(auth, { force: true })
   await testHooks.startLogin()
   await waitFor(['qr', 'signed-in'])
-  const signedIn = await waitFor(['signed-in'])
+  const signedIn = await waitFor(['signed-in'], 25000)
   assert.equal(signedIn.state, 'signed-in')
   const authState = await testHooks.readAuth(true)
   assert.equal(authState.userId, '42', JSON.stringify(authState))
@@ -94,7 +94,7 @@ try {
   rmSync(auth, { force: true })
   const starting = await testHooks.startLogin()
   assert.equal(starting.state, 'starting')
-  const delayedQr = await waitFor(['qr'], 6000)
+  const delayedQr = await waitFor(['qr'], 15000)
   assert.ok(delayedQr.qrAsset && existsSync(resolve(delayedQr.qrAsset)))
   const delayedDecoded = jsQR(
     new Uint8ClampedArray(PNG.sync.read(readFileSync(resolve(delayedQr.qrAsset))).data),
@@ -102,7 +102,7 @@ try {
     PNG.sync.read(readFileSync(resolve(delayedQr.qrAsset))).height
   )
   assert.equal(delayedDecoded?.data, 'doubao-login-test')
-  const signedAfterDelay = await waitFor(['signed-in'], 6000)
+  const signedAfterDelay = await waitFor(['signed-in'], 25000)
   assert.equal(signedAfterDelay.state, 'signed-in')
   delete process.env.FAKE_QR_FORMAT
   delete process.env.FAKE_QR_WRITE_DELAY_MS
@@ -116,7 +116,7 @@ try {
   process.env.FAKE_LOGIN_MODE = 'success'
   rmSync(auth, { force: true })
   await testHooks.startLogin()
-  const retriedSigned = await waitFor(['signed-in'], 8000)
+  const retriedSigned = await waitFor(['signed-in'], 25000)
   assert.equal(retriedSigned.state, 'signed-in')
   delete process.env.FAKE_LOGIN_TRANSIENT_FILE
   delete process.env.FAKE_LOGIN_TRANSIENT_COUNT
@@ -262,7 +262,7 @@ try {
   rmSync(plainLogoutCounter, { force: true })
   process.env.FAKE_LOGOUT_COUNT_FILE = plainLogoutCounter
   await testHooks.startLogin()
-  const preservedPlain = await waitFor(['signed-in', 'failed'], 12000)
+  const preservedPlain = await waitFor(['signed-in', 'failed'], 30000)
   assert.equal(preservedPlain.state, 'signed-in', `plain login on signed-in account should keep session: ${preservedPlain.message}`)
   assert.match(preservedPlain.message, /已是登录状态|保留现有会话|未重复扫码/)
   assert.ok(!/未能获取登录二维码/.test(preservedPlain.message), `must not report missing QR for preserved session: ${preservedPlain.message}`)

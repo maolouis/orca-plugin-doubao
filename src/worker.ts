@@ -1076,7 +1076,7 @@ async function buildUsage(force = false, probe?: Awaited<ReturnType<typeof curre
   }
   if (!cookie) {
     const usage = emptyUsage(
-      `当前账号尚未绑定网页额度授权 Cookie。官方 CLI 无机器可读额度命令；换号后可在下方“更新额度授权 Cookie”粘贴当前账号（用户 ${auth.userId}）的网页 Cookie（保存后切回会自动恢复本账号授权）。${USAGE_OFFICIAL_PATH}。`,
+      '官方 CLI 暂未开放免 Cookie 的额度接口，但不配置 Cookie 也可以直接看额度：点击下方「在官方页面查看额度」即可在已登录的豆包网页或客户端中查看当前账号额度（打开后请核对网页账号与上方当前用户 ID 一致），无需复制或验证 Cookie。如需面板内直接显示额度数字，可展开下方「可选：面板内自动显示额度」按需配置一次。',
       'unavailable'
     )
     usageCache = null
@@ -1092,7 +1092,7 @@ async function buildUsage(force = false, probe?: Awaited<ReturnType<typeof curre
     } else {
       usageCache = null
       return emptyUsage(
-        `插件自有的旧网页授权已绑定到另一个已验证 CLI 账号（用户 ${binding.cliUserId}），不会跨号复用。当前官方 CLI 没有提供机器可读额度授权；请在下方“更新额度授权 Cookie”绑定当前用户 ${auth.userId} 的网页 Cookie（绑定一次后切回可自动恢复），切回用户 ${binding.cliUserId} 点“重试”也可自动恢复：${USAGE_OFFICIAL_PATH}。`,
+        '当前 CLI 已切换到另一个已验证 CLI 账号，旧账号的面板额度绑定不会跨号套用。无需粘贴或验证 Cookie：直接点击下方「在官方页面查看额度」即可查看当前账号额度（请核对网页账号与上方当前用户 ID 一致）。若当前账号之前已配置过面板额度，会自动恢复显示。',
         'unavailable'
       )
     }
@@ -1101,7 +1101,7 @@ async function buildUsage(force = false, probe?: Awaited<ReturnType<typeof curre
   if (!fromVault && binding && binding.cookieSha256 !== effectiveSha) {
     usageCache = null
     return emptyUsage(
-      `旧网页授权已绑定用户 ${binding.cliUserId}，但授权文件指纹已变化，不会跨号复用或自动继承旧绑定。请通过“更新额度授权 Cookie”重新核对绑定。`,
+      '面板内旧额度授权文件指纹已变化，为避免串号不会跨号复用，已停止套用旧额度。无需重新验证 Cookie：直接点击下方「在官方页面查看额度」即可查看当前账号额度。',
       'unavailable'
     )
   }
@@ -1123,14 +1123,14 @@ async function buildUsage(force = false, probe?: Awaited<ReturnType<typeof curre
     if (!cookieCheck.userId) {
       usageCache = null
       return emptyUsage(
-        `无法核对插件网页授权所属账号（${cookieCheck.error ?? '未知原因'}），为避免跨号显示已丢弃本次额度。若 Cookie 已过期或刚换号，请在下方“更新额度授权 Cookie”粘贴当前账号的网页 Cookie；${USAGE_OFFICIAL_PATH}。`,
+        `面板内旧授权已失效或暂时无法核对其所属账号（${cookieCheck.error ?? '未知原因'}），旧额度已撤下。无需重新粘贴 Cookie：直接点击下方「在官方页面查看额度」即可查看当前账号额度。`,
         'unavailable'
       )
     }
     if (cookieCheck.userId !== requestUserId) {
       usageCache = null
       return emptyUsage(
-        `额度网页授权属于用户 ${cookieCheck.userId}，与当前已验证 CLI 用户 ${requestUserId} 不一致（另一个已验证 CLI 账号），旧账号额度已撤下且不会跨号复用。若刚换号，请用下方“更新额度授权 Cookie”绑定当前账号的网页 Cookie；${USAGE_OFFICIAL_PATH}。`,
+        `面板内旧绑定授权属于用户 ${cookieCheck.userId}，与当前已验证 CLI 用户 ${requestUserId} 不一致（旧账号额度不会混显）。无需重新复制 Cookie 验证：直接点击下方「在官方页面查看额度」即可查看当前账号额度。`,
         'unavailable'
       )
     }
@@ -1775,7 +1775,7 @@ async function finishLoginSuccess(runId: number, preservedSession = false): Prom
     message: preservedSession
       ? `CLI 当前已是登录状态${auth.userId ? `（用户 ${auth.userId}）` : ''}，官方登录保留了现有会话、未重复扫码。${models ? '模型列表已刷新。' : ''}如需换号请点击“引导换号”。`
       : switched
-        ? `换号成功${auth.userId ? `（新用户 ${auth.userId}）` : ''}；${models ? `新账号模型列表已刷新（优先使用 ${models.selectedModelName}）` : '模型列表暂未刷新，新会话将使用当前默认模型'}。旧账号会话即将隔离，请新建聊天使用新账号；若额度提示授权属于旧账号，可在下方“更新额度授权 Cookie”中绑定新账号网页 Cookie。`
+        ? `换号成功${auth.userId ? `（新用户 ${auth.userId}）` : ''}；${models ? `新账号模型列表已刷新（优先使用 ${models.selectedModelName}）` : '模型列表暂未刷新，新会话将使用当前默认模型'}。旧账号会话即将隔离，请新建聊天使用新账号；额度无需重新验证 Cookie，可直接点击上方「在官方页面查看额度（免 Cookie）」查看新账号额度。`
         : `登录成功${auth.userId ? `（用户 ${auth.userId}）` : ''}；${models ? `当前账号模型列表已刷新，会话将优先使用 ${models.selectedModelName}` : '模型列表暂未刷新，新会话将使用 CLI 当前默认模型'}。当前面板不会刷新中断，可继续在此聊天或新建聊天。`,
     qrAsset: null,
     startedAt: loginState.startedAt
@@ -2346,7 +2346,7 @@ async function startLogin(): Promise<DoubaoLoginState> {
 }
 
 /**
- * Fallback sign-in path: launch official `doubao login --qr=png` inside a real
+ * Fallback sign-in path: launch official `doubao login --qr=full` inside a real
  * terminal window so the user gets native CLI prompts (and no passport 403
  * browser-session constraints of an embedded stdio pipe). Meanwhile this worker
  * polls `auth status` (every 3s, bounded to 3 minutes max, cancellable any time)
@@ -2382,7 +2382,7 @@ function openTerminalLogin(): DoubaoLoginState {
         'echo ============================================',
         'echo   Doubao CLI QR Login',
         'echo ============================================',
-        `"${DOUBAO_EXE}" login --qr=png`,
+        `"${DOUBAO_EXE}" login --qr=full`,
         'echo.',
         'echo [Done] Check the message above. You can close this window.',
         'timeout /t 30 /nobreak >nul'
@@ -2401,13 +2401,13 @@ function openTerminalLogin(): DoubaoLoginState {
     } else if (IS_MAC) {
       const safeExe = DOUBAO_EXE.replace(/"/g, '\\"')
       const term = spawn('osascript', [
-        '-e', `tell application "Terminal" to do script "${safeExe} login --qr=png"`,
+        '-e', `tell application "Terminal" to do script "${safeExe} login --qr=full"`,
         '-e', 'tell application "Terminal" to activate'
       ], { detached: true, stdio: 'ignore' })
       term.on('error', () => undefined)
       term.unref()
     } else {
-      const term = spawn('x-terminal-emulator', ['-e', DOUBAO_EXE, 'login', '--qr=png'], { detached: true, stdio: 'ignore' })
+      const term = spawn('x-terminal-emulator', ['-e', DOUBAO_EXE, 'login', '--qr=full'], { detached: true, stdio: 'ignore' })
       term.on('error', () => undefined)
       term.unref()
     }
@@ -2415,7 +2415,7 @@ function openTerminalLogin(): DoubaoLoginState {
     switchSourceUserId = null
     return publishLogin({
       state: 'failed',
-      message: `无法自动打开系统终端（${error instanceof Error ? error.message : String(error)}）。请手动在终端运行 doubao login --qr=png 完成登录。`,
+      message: `无法自动打开系统终端（${error instanceof Error ? error.message : String(error)}）。请手动在终端运行 doubao login --qr=full 完成登录（可直接看到二维码与官方报错，可按 Ctrl+C 优雅取消）。`,
       qrAsset: null,
       startedAt: null
     })
@@ -2424,7 +2424,7 @@ function openTerminalLogin(): DoubaoLoginState {
   const startedAt = Date.now()
   publishLogin({
     state: 'starting',
-    message: '已打开官方终端登录窗口，请在该窗口中用豆包 App 扫码并确认。登录成功后此处会自动识别（本面板可正常操作，也可点击“取消登录”停止监测）。',
+    message: '已打开官方终端窗口（doubao login --qr=full），二维码直接显示在该窗口中，请用豆包 App 扫码确认（如遇报错可直接看到官方原文，或按 Ctrl+C 优雅取消）。插件每 3 秒自动检测登录结果，成功后自动更新模型与状态。',
     qrAsset: null,
     startedAt
   })
