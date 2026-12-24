@@ -1,0 +1,159 @@
+# MCP 冷启动提速（zeqi / ai-memory 桥接拉不起来）
+
+## 症状
+
+Orca 新建豆包对话报：
+
+```
+Internal error: MCP server startup failed.
+{"reason":"mcp_server_start_failed","servers":[
+  {"name":"zeqi","state":"FAILED","errorCode":"HELPER_UNAVAILABLE"},
+  {"name":"ai-memory","state":"FAILED","errorCode":"HELPER_UNAVAILABLE"}]}
+```
+
+豆包 CLI 日志（`%LOCALAPPDATA%\doubao_cli\logs\native\doubao-*.log`）对应
+`STDIO MCP initialize failed: discover and legacy initialize both failed`。
+失败样本 lifecycle 824/887/951ms，成功样本最短 810ms —— helper 的
+initialize 预算实测约 **800~820ms**，不是文档直觉上的 1s。
+
+## 根因
+
+`zeqi_mcp_server.py` / `ai_memory_mcp_server.py` 顶层 `import mcp`：
+
+| 项 | 耗时 |
+| --- | --- |
+| venv python 启动 | ~50ms |
+| `mcp.types` pydantic 模型构建 | ~255ms（惰性导出后仍躲不掉，server 握手必须它） |
+| `mcp.shared.session` 拖入 httpx、jsonschema 等 | ~140ms |
+| SDK 低层 server/session 栈 + 脚本自身 | ~150ms |
+
+spawn→initialize 合计 700~950ms，贴着预算线，机器稍忙即超时。
+仅把 `mcp/__init__.py`、`mcp/server/__init__.py` 换成 PEP 562 惰性导出
+（`tools/mcp-servers/mcp__init__.lazy.py` / `mcp_server__init__.lazy.py`）
+只能砍掉 client/fastmcp 侧的 eager 导入，剩余仍在 620~790ms 徘徊，
+**不足以根治**（对 creatorhub 连接器仍是有益减负，保留）。
+
+## 最终修复：raw stdio 引导，彻底不 import SDK
+
+`tools/mcp-servers/mcp_stdio_bootstrap.py`（部署在
+`E:\Workbenches\mcp-servers\`，与两个服务脚本同目录，靠脚本目录自动入
+sys.path）用纯 stdlib 实现了 MCP stdio 传输的必要子集：
+
+- initialize 协商（支持 2024-11-05 / 2025-03-26 / 2025-06-18，回显客户端版本）
+- ping / tools/list / tools/call（异常按 MCP 约定回 `isError:true`）
+- notifications 吞掉，其余带 id 请求回 `-32601`
+
+两个服务脚本把 `import mcp.*` 换成引导模块，并用同名 dict 工厂 stub 顶掉
+`types.Tool / types.TextContent / types.ToolAnnotations`——工具定义与调用
+逻辑本体一行未动（SDK 序列化到线上本来就是这些 camelCase 字段）。
+
+修复后实测（通过已安装 shim 直发 `session/new`，含两个 mcpServers）：
+
+- 直测 spawn→initialize：**71~87ms**（原来 700~950ms）
+- CLI 日志：两个 connector `state=READY`，zeqi lifecycle **327ms**，
+  `tool catalog built ready_connector_count=2 tool_count=24`
+
+## 应用位置
+
+- 生效目录：`E:\Workbenches\mcp-servers\`
+  （`zeqi_mcp_server.py`、`ai_memory_mcp_server.py`、`mcp_stdio_bootstrap.py`；
+  本目录 `tools/mcp-servers/` 是仓库副本，三份文件必须同目录）。
+- MCP 定义（`bot-tools.json` / `mcp.json`）无需改动：command/args 路径不变。
+- venv 惰性补丁（可选保留）：
+  `E:\Workbenches\creatorhub\.venv-mcp\Lib\site-packages\mcp\`，
+  原文件备份 `__init__.py.eager.bak`。重建 venv 或升级 mcp 包后如需保留再覆盖。
+
+## 验证
+
+```bash
+# 手工握手计时（应 <150ms）
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"p","version":"1"}}}\n' \
+  | "E:/Workbenches/creatorhub/.venv-mcp/Scripts/python.exe" E:/Workbenches/mcp-servers/zeqi_mcp_server.py
+```
+
+或在 Orca 新建豆包对话，确认不再出现 `mcp_server_start_failed`。
+
+## 边界
+
+- 引导层不做进度通知 / completion / sampling / roots —— 这两个服务器用不到。
+- 若未来工具输出要返回 image/resource 等富内容，dict 直写线格式即可，无需 SDK。
+
+## 追加：creatorhub 拉不起来 + 沙箱子进程空环境（WinError 10106）
+
+zeqi / ai-memory 修好后，Orca 豆包会话仍偶发
+`Kimi couldn't start`，CLI 日志显示第三个 connector
+（creatorhub，`python -m app.agent.mcp_server`）
+`STDIO MCP initialize failed` / `HELPER_UNAVAILABLE`。
+
+埋点实测的根因链：
+
+1. **helper 用 mcpServers 定义里的 `env` 整体替换父环境**，沙箱子进程的
+   `os.environ` 只剩定义里那几条 —— `SYSTEMROOT` 不存在。
+2. Winsock 目录（注册表 NameSpace_Catalog5）里的提供程序路径含
+   `%SystemRoot%` 变量；无法展开 → `WSAStartup` 失败 →
+   **任何 `socket()` 创建都报 WinError 10106**。
+3. Python 的 `asyncio/__init__.py` 顶层 `import _overlapped` 会触发
+   WSAStartup —— 所以在沙箱里 `import asyncio` 直接抛 OSError；
+   stdio 子进程若在 initialize 前执行它（顶层导入或 tools/list 惰性导入）
+   即崩/返回空工具。zeqi、ai-memory 之所以 initialize 能过，只是因为
+   bootstrap 把 `asyncio` 推迟到了 tools/call 分支 —— 工具**调用**其实
+   同样会挂（隐患）。
+4. 命名管道不经 Winsock，实测可穿透沙箱边界；但只要修好 1，TCP/HTTP
+   回环连接在沙箱内也正常（已验证 stub 后端 GET /api/agent/tools 成功）。
+
+修复（一行）：`mcp_stdio_bootstrap.py` 模块顶部
+
+```python
+os.environ.setdefault("SYSTEMROOT", r"C:\Windows")
+```
+
+三份副本已同步：`E:\Workbenches\mcp-servers\`（zeqi/ai-memory 生效目录）、
+`E:\Workbenches\creatorhub\app\agent\`、本仓库 `tools\mcp-servers\`。
+
+creatorhub 侧配套改动（`app\agent\mcp_server.py`）：
+
+- 去掉顶层 `import asyncio`（改到 `_Handlers.tools()` 内，此时 bootstrap
+  已入环境）；`httpx` 本就是惰性导入。
+- 走 raw stdio bootstrap（与 zeqi/ai-memory 同模式），bot-tools.json 的
+  `-m app.agent.mcp_server` 定义不变。
+- tools/list 的后端请求超时降到 5s（tools/call 保持 65s），后端未启动时
+  连接拒绝即时返回，bootstrap 守卫回空工具表，connector 仍 READY，
+  不再拖死 session/new。
+
+实测（三服务器全量 e2e，stub 后端）：`session/new OK 1.2~1.3s`，
+CLI 日志 `tool catalog built ready_connector_count=3`，creatorhub
+`state=READY tool_count=2`。
+
+排障用探针结论（勿在生产脚本里复现）：
+
+- `socket.socket()` 沙箱内报 10106 ⇔ 环境缺 SYSTEMROOT；
+- 未监听端口的 connect 表现为超时（非拒绝）属正常现象；
+- `\\.\pipe\` 双向通信在沙箱内外均验证可用（备用传输路线，最终未需要）。
+
+## 追加二：多开并发仍偶发 creatorhub HELPER_UNAVAILABLE
+
+SYSTEMROOT 修复后单会话全绿，但同时打开多个豆包/kimi 会话时又偶发失败。
+CLI 日志形态变了：`stage=MCP_INITIALIZE durationMs=657`（超时被掐），
+不再是进程崩溃 —— 即 **helper 的每 connector ~800ms 预算在并发 spawn
+下不够用**：每个会话 3 个 python 进程同时创建，Orca trace 里
+spawn→ready 从 984ms 一路劣化到 27976ms，最慢的 connector 撞线。
+
+`stdioInitializeTimeoutMs` 是 CLI 硬编码传给 helper 的，无配置开关。
+
+修复：**三合一**。zeqi（`zeqi_*`）、ai-memory（`memory_*`）、creatorhub
+（白名单工具名）的工具名天然互不重叠，合并为单进程
+`mcp_trio_server.py`（`tools/mcp-servers/`，部署在
+`E:\Workbenches\mcp-servers\`），每会话 spawn 数 3→1。工具名、调用
+语义与三份单服务器完全一致；creatorhub 后端未启动时 trio 照常以
+zeqi+memory 工具集 READY。
+
+- `bot-tools.json` 三条 python 条目合并为一条 `creatorhub`（指向 trio
+  脚本，env 合并 ZEQI_URL / ZEQI_DATA_DIR / AI_MEMORY_VAULT_PATH /
+  CREATORHUB_URL），原文件备份 `bot-tools.json.bak-trio`。
+- `mcp.json` 参考配置同步为 trio 形态。
+- 实测：4 个 shim 会话并发 `session/new` 全 OK（1.2~1.6s），
+  CLI 日志每会话 `ready_connector_count=1`。
+- 裸进程直测：initialize 80ms，tools/list 26 项（18 zeqi + 6 memory
+  + 2 stub creatorhub），memory/creatorhub tools/call 均通。
+
+
