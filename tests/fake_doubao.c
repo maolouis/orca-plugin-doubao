@@ -388,6 +388,15 @@ int main(int argc, char **argv) {
                     fclose(sf);
                 }
             }
+            if (getenv("FAKE_PROMPT_EMIT_UPDATE") && strcmp(getenv("FAKE_PROMPT_EMIT_UPDATE"), "1") == 0) {
+                /* Real CLI streams notifications with NO top-level id before the
+                   prompt reply; some carry nested "id" fields inside rawInput. */
+                printf("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"fake-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"chunk-one\"}}}}\n");
+                printf("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"fake-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"title\":\"nested-mode-id\",\"status\":\"in_progress\",\"rawInput\":{\"id\":\"shim-mode-999\"}}}}\n");
+                printf("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"fake-session\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"status\":\"completed\",\"rawInput\":{\"id\":9960002}}}}\n");
+                printf("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"fake-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-2\",\"status\":\"in_progress\",\"rawInput\":{\"id\":9980001}}}}\n");
+                fflush(stdout);
+            }
             printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\n", id);
         } else if (strstr(line, "\"method\":\"session/set_config_option\"")) {
             char cfgId[64] = "", val[128] = "";

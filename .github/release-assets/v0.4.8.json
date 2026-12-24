@@ -1,0 +1,19 @@
+{
+  "tag": "v0.4.8",
+  "runId": 51621979277,
+  "sourceCommit": "95a10ece968da37fede26aa6f4602b3fda579a12",
+  "assets": [
+    {
+      "platform": "windows-x64",
+      "artifact": "doubao-acp-shim-windows-x64",
+      "file": "doubao-acp-shim.exe",
+      "sha256": "f1c659cf11a159b11d585c6b242ef5a5ad3c5bec7abfabe2944ddaa102cc9b67"
+    },
+    {
+      "platform": "macos-arm64",
+      "artifact": "doubao-acp-shim-macos-arm64",
+      "file": "doubao-acp-shim",
+      "sha256": "1204714d85c8ffbcabfb445ee0473061acee7450dfaf7ce603d18cf063c26d2c"
+    }
+  ]
+}

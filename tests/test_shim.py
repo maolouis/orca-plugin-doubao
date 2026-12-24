@@ -767,5 +767,131 @@ class ShimStartupTests(unittest.TestCase):
 
 
 
+class ShimRequestIdAndNotificationTests(unittest.TestCase):
+    """Regressions for stale/uninitialised request_id and nested-id misclassification."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temp = tempfile.TemporaryDirectory(prefix="doubao-shim-rid-test-")
+        cls.root = Path(cls.temp.name)
+        cc = compiler()
+        suffix = ".exe" if sys.platform == "win32" else ""
+        cls.shim = cls.root / f"doubao-acp-shim{suffix}"
+        cls.fake = cls.root / f"fake-doubao{suffix}"
+        if sys.platform == "win32":
+            subprocess.run([cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(cls.shim), str(ROOT / "shim/shim.c"), "-lntdll"], check=True)
+            subprocess.run([cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(cls.fake), str(ROOT / "tests/fake_doubao.c")], check=True)
+        else:
+            prefix = [cc, "clang"] if cc == "xcrun" else [cc]
+            subprocess.run([*prefix, "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", "-o", str(cls.shim), str(ROOT / "shim/shim.c")], check=True)
+            subprocess.run([*prefix, "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", "-o", str(cls.fake), str(ROOT / "tests/fake_doubao.c")], check=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temp.cleanup()
+
+    def make(self, **env: str) -> ShimProcess:
+        name = self.id().rsplit(".", 1)[-1]
+        case = self.root / name
+        case.mkdir(exist_ok=True)
+        suffix = self.shim.suffix
+        shim = case / f"doubao-acp-shim{suffix}"
+        shutil.copy2(self.shim, shim)
+        return ShimProcess(shim, self.fake, case, **env)
+
+    @staticmethod
+    def exchange_collecting(proc: ShimProcess, payload: dict, timeout: float = 10.0) -> tuple[dict, list[dict]]:
+        assert proc.process.stdin is not None
+        proc.process.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        proc.process.stdin.flush()
+        seen: list[dict] = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                line = proc.lines.get(timeout=max(0.05, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            message = json.loads(line)
+            if message.get("id") == payload.get("id"):
+                return message, seen
+            seen.append(message)
+        raise AssertionError(f"timed out waiting for id={payload.get('id')}; received {len(seen)} other messages")
+
+    def assert_four_updates(self, updates: list[dict]) -> None:
+        stream = [m for m in updates if m.get("method") == "session/update"]
+        kinds = [m["params"]["update"]["sessionUpdate"] for m in stream]
+        self.assertEqual(
+            kinds,
+            ["agent_message_chunk", "tool_call", "tool_call_update", "tool_call"],
+            f"expected all 4 streamed session/update notifications to be forwarded, got {updates}",
+        )
+
+    def test_mode_sync_then_prompt_forwards_all_notifications_and_string_ids(self) -> None:
+        proc = self.make(FAKE_PROMPT_EMIT_UPDATE="1")
+        try:
+            self.exchange_collecting(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            new_reply, _ = self.exchange_collecting(
+                proc,
+                {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(self.root), "mcpServers": []}},
+            )
+            sid = new_reply["result"]["sessionId"]
+            self.assertEqual(sid, "fake-session")
+
+            # String request id + mode switch triggers synthetic "shim-mode-1" on the child.
+            # Previously: id on downstream stack stayed "shim-mode-1" afterwards and every
+            # notification without a top-level "id" was swallowed as a mode reply.
+            mode_reply, _ = self.exchange_collecting(
+                proc,
+                {"jsonrpc": "2.0", "id": "req-mode-abc", "method": "session/set_config_option",
+                 "params": {"sessionId": sid, "configId": "mode", "value": "auto"}},
+            )
+            self.assertEqual(mode_reply["id"], "req-mode-abc")
+            self.assertIn("result", mode_reply, f"mode reply must be a valid JSON response: {mode_reply}")
+
+            # Prompt with string id: nested "id" values inside rawInput (shim-mode-999,
+            # 9960002 = REC_RETRY_ID, 9980001 = internal initialize) must be ignored.
+            reply, updates = self.exchange_collecting(
+                proc,
+                {"jsonrpc": "2.0", "id": "prompt-req-2", "method": "session/prompt",
+                 "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}},
+            )
+            self.assertEqual(reply["id"], "prompt-req-2")
+            self.assertEqual(reply.get("result", {}).get("stopReason"), "end_turn")
+            self.assert_four_updates(updates)
+        finally:
+            proc.close()
+
+    def test_effort_and_model_sync_then_prompt_forwards_all_notifications(self) -> None:
+        proc = self.make(FAKE_PROMPT_EMIT_UPDATE="1")
+        try:
+            self.exchange_collecting(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.exchange_collecting(
+                proc,
+                {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(self.root), "mcpServers": []}},
+            )
+            case_dir = proc.launch_log.parent
+
+            # Native model selection returns string-id reply unharmed.
+            model_reply, _ = self.exchange_collecting(
+                proc,
+                {"jsonrpc": "2.0", "id": "model-req-xyz", "method": "session/set_config_option",
+                 "params": {"sessionId": "fake-session", "configId": "model", "value": "model-2"}},
+            )
+            self.assertEqual(model_reply["id"], "model-req-xyz")
+
+            # Live panel effort edit forces synthetic "shim-e-*" sync before prompt.
+            (case_dir / "effort.txt").write_text("high\n", encoding="utf-8")
+            reply, updates = self.exchange_collecting(
+                proc,
+                {"jsonrpc": "2.0", "id": 9, "method": "session/prompt",
+                 "params": {"sessionId": "fake-session", "prompt": [{"type": "text", "text": "hi"}]}},
+            )
+            self.assertEqual(reply["id"], 9)
+            self.assertEqual(reply.get("result", {}).get("stopReason"), "end_turn")
+            self.assert_four_updates(updates)
+        finally:
+            proc.close()
+
+
 if __name__ == "__main__":
     unittest.main()
