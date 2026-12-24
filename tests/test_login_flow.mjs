@@ -334,6 +334,21 @@ try {
   assert.equal(testHooks.loginTransientOutput('登录会话正被其他 CLI 进程使用', 1), true)
   assert.equal(testHooks.loginTransientOutput('conflict: 正在切换账号，请稍后重试', 7), true)
 
+  // Binary-verified HTTP 403 (phase=10, out_code=1) texts: no "身份验证服务", no
+  // "http_status=403", and main line A alone has no "稍后重试" either. Exit code may
+  // be 1 or 7; all variants must be passport=true and transient=false.
+  const pTextA = '登录失败，请检查网络连接和本地存储权限后重试。若仍失败，请联系支持。'
+  const pTextB = `${pTextA}\n登录服务返回了无法识别的结果，请稍后重试。若仍失败，请联系支持。`
+  const pTextC = `${pTextA}请运行 \`doubao login\` 后重试。`
+  for (const txt of [pTextA, pTextB, pTextC]) {
+    for (const exitCode of [1, 7, null]) {
+      assert.equal(testHooks.loginPassportFailureOutput(txt), true, `real 403 text must be passport: ${txt}`)
+      assert.equal(testHooks.loginTransientOutput(txt, exitCode), false, `real 403 text must NOT be transient (code=${exitCode}): ${txt}`)
+    }
+  }
+  assert.equal(testHooks.loginPassportFailureOutput('conflict: 正在切换账号，请稍后重试'), false)
+  assert.equal(testHooks.loginTransientOutput('conflict: 正在切换账号，请稍后重试', 7), true)
+
   const p403Counter = join(root, 'passport-403-counter.txt')
   rmSync(p403Counter, { force: true })
   rmSync(auth, { force: true })
@@ -357,6 +372,35 @@ try {
   delete process.env.FAKE_LOGIN_SCENARIO
   delete process.env.FAKE_LOGIN_SCENARIO_FILE
   rmSync(p403Counter, { force: true })
+  process.env.DOUBAO_ACP_LOGIN_RETRY_MS = '60'
+
+  // Real HTTP 403 main-text variants with exit code 7 (binary-verified phase=10 out_code=1):
+  // attempt 1 emits main text A only, attempt 2 emits text C (with `doubao login` hint).
+  // Must still be classified as passport 403 (exactly 2 spawns), NOT local transient (7 spawns).
+  const p403Code7Counter = join(root, 'passport-403-code7-counter.txt')
+  rmSync(p403Code7Counter, { force: true })
+  rmSync(auth, { force: true })
+  process.env.FAKE_LOGIN_SCENARIO = 'passport_403_code7'
+  process.env.FAKE_LOGIN_SCENARIO_FILE = p403Code7Counter
+  process.env.FAKE_LOGIN_MODE = 'wait'
+  process.env.DOUBAO_ACP_LOGIN_RETRY_MS = '200'
+  const t403C7Start = Date.now()
+  await testHooks.startLogin()
+  const failed403Code7 = await waitFor(['failed'], 10000)
+  const elapsed403Code7 = Date.now() - t403C7Start
+  assert.equal(failed403Code7.state, 'failed', `expected failed for code=7 passport 403, got ${failed403Code7.state}: ${failed403Code7.message}`)
+  assert.ok(failed403Code7.message.includes('请检查网络连接和本地存储权限后重试'), `message must surface real CLI 403 main text, got: ${failed403Code7.message}`)
+  assert.ok(failed403Code7.message.includes('限流') && failed403Code7.message.includes('已停止自动重试'), `message must explain gateway rate-limit cooldown and stopped retry, got: ${failed403Code7.message}`)
+  assert.ok(failed403Code7.message.includes('冷却期未过同样会失败'), `message must clarify terminal login also fails during cooldown, got: ${failed403Code7.message}`)
+  assert.ok(!/本地登录服务正在启动/.test(failed403Code7.message), `403 must never display local service starting message: ${failed403Code7.message}`)
+  assert.ok(elapsed403Code7 < 8000, `code=7 passport 403 must stop within seconds, took ${elapsed403Code7}ms`)
+  assert.equal(Number(readFileSync(p403Code7Counter, 'utf8').trim()), 2, 'code=7 passport 403 must do exactly 1 initial + 1 passport retry = 2 spawns, not transient retries')
+  await new Promise((r) => setTimeout(r, 1200))
+  assert.equal(Number(readFileSync(p403Code7Counter, 'utf8').trim()), 2, 'no background login respawns after code=7 passport 403 failure')
+  assert.equal(testHooks.loginState().state, 'failed', 'state stays failed after code=7 passport 403')
+  delete process.env.FAKE_LOGIN_SCENARIO
+  delete process.env.FAKE_LOGIN_SCENARIO_FILE
+  rmSync(p403Code7Counter, { force: true })
   process.env.DOUBAO_ACP_LOGIN_RETRY_MS = '60'
 
   // A single transient passport hiccup gets 1 polite retry and then stays on the live QR.

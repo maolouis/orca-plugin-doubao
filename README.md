@@ -273,6 +273,25 @@ The tagged plugin source contains no binary or archive. CI builds and tests the
 Windows and macOS shims separately; the manual release workflow publishes both
 assets only after both jobs and their SHA-256 checks pass.
 
+## v0.4.7
+
+- Tighten passport HTTP 403 classification from binary-verified CLI strings (Item #199):
+  official CLI 2.38.x on `phase=10` `http_status=403` keeps `out_code=1` and prints
+  `登录失败，请检查网络连接和本地存储权限后重试。若仍失败，请联系支持。` (plus
+  `登录服务返回了无法识别的结果，请稍后重试。…` when detail is empty, or
+  `请运行 \`doubao login\` 后重试。`), containing neither `http_status=403` nor
+  `身份验证服务`, and its process exit code can be `7`.
+- Make `loginPassportFailureOutput` and `loginTransientOutput` **strictly mutually
+  exclusive**: `loginTransientOutput` returns `false` immediately for any passport
+  rejection before checking `code === 7` or local service errors; `loginPassportFailureOutput`
+  now matches the exact 403 main phrase `请检查网络连接和本地存储权限后重试` and drops the
+  bare word `稍后重试` so local `conflict: 正在切换账号，请稍后重试` stays a local transient.
+  Result: 403 text A / B / C with exit code 1 or 7 always do **at most 1 polite retry**
+  (2 spawns total) and stop in `failed`, never falling into the 6-try local transient loop.
+- Update the passport failure message to state clearly that gateway rate-limit / risk-control
+  cooldown is temporary, auto-retry has stopped, and **在终端登录 uses the same official
+  `get_qrcode` endpoint and will also fail while the cooldown has not elapsed**.
+
 ## v0.4.6
 
 - Fix **"QR stable but scanning never logs in, keeps requesting / stuck"** (Item #199
