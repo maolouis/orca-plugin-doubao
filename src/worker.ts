@@ -2031,22 +2031,31 @@ function runOneLoginAttempt(runId: number, startedAt: number, attempt: number): 
 }
 
 /**
- * Strictly local cold-start / IPC / session-lock failures only.
- * Never include generic "稍后重试" / "超时" / "身份验证服务" here: official
- * CLI 2.38.4 prints those when passport rejects QR polling with HTTP 403, and
- * treating them as local cold-start caused an endless 7-minute retry storm.
+ * Passport / gateway rejections (including HTTP 403 risk-control cooldown).
+ * Binary-verified official CLI strings for phase=10 HTTP 403 are:
+ *   main: "登录失败，请检查网络连接和本地存储权限后重试。若仍失败，请联系支持。"
+ *   appended detail (when detail is empty): "登录服务返回了无法识别的结果，请稍后重试。若仍失败，请联系支持。"
+ * They do NOT contain "http_status=403" or "身份验证服务". Avoid the bare word
+ * "稍后重试" here so local conflicts like "conflict: 正在切换账号，请稍后重试"
+ * remain local transients instead of being misclassified as passport rejections.
  */
 function loginPassportFailureOutput(text: string): boolean {
-  return /身份验证服务|登录服务暂时不可用|登录服务返回了无法识别的结果|无法完成设备注册|设备注册服务|登录会话初始化失败|无法建立登录会话|无法初始化登录流程|无法连接登录服务|稍后重试|http_status=403|HTTP\s*403|\b403\s*Forbidden\b/i.test(text)
+  return /身份验证服务|登录服务暂时不可用|登录服务返回了无法识别的结果|请检查网络连接和本地存储权限后重试|无法完成设备注册|设备注册服务|登录会话初始化失败|无法建立登录会话|无法初始化登录流程|无法连接登录服务|http_status=403|HTTP\s*403|\b403\s*Forbidden\b/i.test(text)
 }
 
+/**
+ * Strictly local cold-start / IPC / session-lock failures only. Always mutually
+ * exclusive with loginPassportFailureOutput (passport rejections win first so
+ * exit code 7 on a passport 403 can never trigger local cold-start retry loops).
+ */
 function loginTransientOutput(text: string, code: number | null, spawnError?: string): boolean {
   // Never auto-retry explicit user rejection or extra-verification requirements.
   if (/拒绝.*登录|拒绝本次登录|该账号需要额外验证|无法创建二维码临时目录/.test(text)) return false
+  if (loginPassportFailureOutput(text)) return false
   const localServiceError = /conflict: 共享服务|正在切换账号|ShellAPI|服务正在停止|无法确认登录状态|在线复核|连接共享服务超时|服务路径无效|已有登录正在进行|无法启动共享服务|共享服务启动期间退出|共享服务正在停止|等待共享服务响应超时|共享服务返回了无效的连接信息|共享服务连接已断开|尚未完成连接就与共享服务断开|正被其他.*进程使用|登录会话正被其他|等待该进程退出|等待二维码输出超时|二维码文件读取失败|discovery|mojo\.connect/i.test(text)
   if (spawnError && /ENOENT|EAGAIN|EBUSY|spawn/i.test(spawnError)) return true
-  if (code === 7 && !/身份验证服务|http_status=403/i.test(text)) return true
-  return localServiceError && !/身份验证服务|http_status=403/i.test(text)
+  if (code === 7) return true
+  return localServiceError
 }
 
 /** Human-readable CLI error tail without chromium log noise or QR temp paths. */
@@ -2259,7 +2268,7 @@ async function runLoginFlow(runId: number, afterSwitch: boolean): Promise<void> 
         message: lastExpired
           ? `二维码多次过期未完成扫码（已自动换码 ${autoQrRefreshes} 次）。请准备好豆包 App 后点击“刷新二维码”获取新二维码，或点击下方“在终端登录”。`
           : lastPassportFailure
-            ? `官方登录服务拒绝了本次二维码登录（${shortDetail}）。通常是刚退出旧账号后官方登录接口暂时限流/风控（如 HTTP 403）或当前网络被拦截，并非面板卡死。已停止自动重试以免加重拦截：请等待 1–2 分钟后点击“刷新二维码”，或点击下方“在终端登录”用官方终端完成扫码（成功后此处会自动识别）。`
+            ? `官方登录接口暂时未通过验证（${shortDetail}）。通常是刚退出旧账号或频繁重试触发了官方网关限流/风控（如 HTTP 403），并非面板卡死。已停止自动重试以免加重拦截：请等待 1–2 分钟限流冷却后再点击“刷新二维码”。注意“在终端登录”也走同一个官方出码接口，冷却期未过同样会失败。`
             : `未能获取登录二维码（尝试 ${attempt} 次）：${shortDetail}。请点击“刷新二维码”重试，或点击下方“在终端登录”用官方终端完成登录。`,
         qrAsset: null,
         startedAt
@@ -2347,8 +2356,9 @@ async function startLogin(): Promise<DoubaoLoginState> {
 
 /**
  * Fallback sign-in path: launch official `doubao login --qr=full` inside a real
- * terminal window so the user gets native CLI prompts (and no passport 403
- * browser-session constraints of an embedded stdio pipe). Meanwhile this worker
+ * terminal window so the character QR and verbatim CLI errors are visible and
+ * Ctrl+C runs the official cancel hook (it still uses the same passport endpoint
+ * and does not bypass a 403 cooldown). Meanwhile this worker
  * polls `auth status` (every 3s, bounded to 3 minutes max, cancellable any time)
  * and settles via finishLoginSuccess() once a verified new account appears.
  */
