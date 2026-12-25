@@ -140,6 +140,19 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Verification timeout\n");
             return 2;
         }
+        const char *failCounter = getenv("FAKE_AUTH_FAIL_COUNTER");
+        if (failCounter && failCounter[0] && file_exists(failCounter)) {
+            char fbuf[32] = "0";
+            int frem = read_text_file(failCounter, fbuf, sizeof(fbuf)) ? atoi(fbuf) : 0;
+            if (frem > 0) {
+                char fnext[32];
+                snprintf(fnext, sizeof(fnext), "%d", frem - 1);
+                write_text_file(failCounter, fnext);
+                fprintf(stderr, "\347\231\273\345\275\225\345\207\255\346\215\256\346\210\226\350\264\246\345\217\267\350\272\253\344\273\275\345\267\262\345\244\261\346\225\210\n");
+                fflush(stderr);
+                return 1;
+            }
+        }
         const char *staleCounter = getenv("FAKE_AUTH_STALE_COUNTER");
         if (!file_exists(auth) && staleCounter && file_exists(staleCounter)) {
             char buf[32] = "0";
@@ -321,6 +334,48 @@ int main(int argc, char **argv) {
             if (getenv("FAKE_QR_FORMAT") && strcmp(getenv("FAKE_QR_FORMAT"), "qr_image") == 0) printf("QR_IMAGE=%s\n", target);
             else printf("QR code: %s\n", target);
             fflush(stdout);
+        }
+        if (scenario && strcmp(scenario, "post_qr_code7_fail") == 0) {
+            /* Phone scan step fails afterwards with exit code 7 that is NOT a passport
+             * 403 and NOT a local session-lock string. Must NOT loop 6 fresh QRs. */
+            pause_ms(500);
+            fprintf(stderr, "\347\231\273\345\275\225\350\257\267\346\261\202\345\244\204\347\220\206\345\274\202\345\270\270\357\274\214\346\234\252\345\256\214\346\210\220\346\234\254\346\254\241\347\241\256\350\256\244\n");
+            fflush(stderr);
+            return 7;
+        }
+        if (scenario && strcmp(scenario, "post_qr_fail_but_authed") == 0) {
+            /* CLI reports failure AFTER emitting QR, yet credentials are already written. */
+            pause_ms(500);
+            if (auth && auth[0]) write_text_file(auth, "fake-post-qr");
+            const char *pu = getenv("FAKE_LOGIN_USER_ID");
+            if (pu && pu[0]) write_text_file(getenv("FAKE_AUTH_USER_FILE"), pu);
+            fprintf(stderr, "Login failed\n");
+            fflush(stderr);
+            return 4;
+        }
+        if (scenario && strcmp(scenario, "post_qr_rejected_phone") == 0) {
+            pause_ms(500);
+            fprintf(stderr, "\344\275\240\345\267\262\346\213\222\347\273\235\346\234\254\346\254\241\347\231\273\345\275\225\n");
+            fflush(stderr);
+            return 1;
+        }
+        if (scenario && strcmp(scenario, "post_qr_delayed_verify") == 0) {
+            /* CLI exits 0 after QR, but shared service reports failed for the first
+             * FAKE_LOGIN_FAIL_PROBES auth checks (~1.2s apart; 8 probes > 9s > old 8s cap). */
+            pause_ms(500);
+            if (auth && auth[0]) write_text_file(auth, "fake-delayed");
+            const char *du = getenv("FAKE_LOGIN_USER_ID");
+            if (du && du[0]) write_text_file(getenv("FAKE_AUTH_USER_FILE"), du);
+            const char *fc = getenv("FAKE_AUTH_FAIL_COUNTER");
+            if (fc && fc[0]) {
+                const char *probes = getenv("FAKE_LOGIN_FAIL_PROBES");
+                char fbuf[32];
+                snprintf(fbuf, sizeof(fbuf), "%d", probes ? atoi(probes) : 8);
+                write_text_file(fc, fbuf);
+            }
+            fputs("Login successful\n", stdout);
+            fflush(stdout);
+            return 0;
         }
         if (mode && strcmp(mode, "wait") == 0) {
             for (;;) pause_ms(100);
