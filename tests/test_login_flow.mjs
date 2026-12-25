@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import process from 'node:process'
 import jsQR from 'jsqr'
 import { PNG } from 'pngjs'
@@ -49,10 +51,15 @@ async function begin(mode) {
 }
 
 try {
+  const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
   const parsed = testHooks.qrPathFromOutput(`QR code: ${process.env.FAKE_QR_PATH}`)
   assert.equal(parsed, process.env.FAKE_QR_PATH)
   const published = testHooks.publishQr(source)
+  // QR images must live under a node_modules segment so Orca's dev-watcher never
+  // reloads the worker on QR write/clear, and NEVER in pluginDir()/assets.
+  assert.ok(published.startsWith('node_modules/.doubao-acp-qr/'), `QR asset must be under isolated node_modules dir, got ${published}`)
   const publishedFile = resolve(published)
+  assert.ok(!publishedFile.startsWith(join(pluginRoot, 'assets')), 'QR PNG must NOT be written under pluginDir()/assets')
   const publishedPng = PNG.sync.read(readFileSync(publishedFile))
   const publishedDecoded = jsQR(new Uint8ClampedArray(publishedPng.data), publishedPng.width, publishedPng.height)
   assert.equal(publishedDecoded?.data, 'doubao-login-test', 'panel QR must decode to official CLI payload')
@@ -424,13 +431,23 @@ try {
   rmSync(p403OnceCounter, { force: true })
 
   // D) Persisted loginState recovery across worker reload: fresh live QR files
-  // restore as `qr`; missing PNG files or interrupted `starting` never stick or
-  // display dead QRs.
+  // restore as `qr`; missing PNG files never restore as dead QR. Fresh `starting`
+  // flows recover as tracked orphans (auto-resumed/monitored, NOT bogus idle), and
+  // only genuinely aged-out `starting` windows settle to non-spinning states.
   const loginStateFile = join(dirname(shimDir), 'doubao-login-state.json')
   writeFileSync(loginStateFile, JSON.stringify({
-    state: 'starting', message: 'interrupted while quitting', qrAsset: null, startedAt: Date.now(), afterSwitch: true
+    state: 'starting', message: '正在启动官方豆包 CLI 登录并获取二维码…', qrAsset: null, startedAt: Date.now(), afterSwitch: true, switchSourceUserId: '555'
   }), 'utf8')
-  assert.equal(testHooks.restorePersistedLoginState().state, 'idle', 'interrupted starting state must recover to idle, not spin forever')
+  const freshStarting = testHooks.restorePersistedLoginState()
+  assert.equal(freshStarting.state, 'starting', 'fresh starting flow must recover as tracked starting, not an idle interruption banner')
+  assert.ok(!freshStarting.message.includes('后台重启中断'), 'must never claim background restart interrupted an active flow')
+  await testHooks.stopLogin('cancelled', 'reset after fresh starting recovery check')
+  writeFileSync(loginStateFile, JSON.stringify({
+    state: 'starting', message: 'old starting before restart', qrAsset: null, startedAt: Date.now() - 3600_000, updatedAt: Date.now() - 3600_000, afterSwitch: false
+  }), 'utf8')
+  const staleStarting = testHooks.restorePersistedLoginState()
+  assert.equal(staleStarting.state, 'idle', 'genuinely aged-out starting state must settle to non-spinning idle')
+  assert.ok(!staleStarting.message.includes('后台重启中断'), 'stale starting message must not blame background restart interruption')
   writeFileSync(loginStateFile, JSON.stringify({
     state: 'qr', message: 'old dead qr', qrAsset: 'assets/nonexistent-doubao-login-qr-dead.png', startedAt: Date.now(), afterSwitch: true
   }), 'utf8')
@@ -505,6 +522,165 @@ try {
     afterSwitch: false, qrIssuedAt: Date.now() - 200000
   }), 'utf8')
   assert.equal(testHooks.restorePersistedLoginState().state, 'expired', 'a QR older than TTL must restore as expired, never as a dead code')
+
+  // F) v0.4.9 root-cause regressions for "扫码后登录失败" and stale switch cards.
+  await testHooks.stopLogin('cancelled', 'prepare v0.4.9 regressions')
+  for (const k of ['FAKE_LOGIN_SCENARIO', 'FAKE_LOGIN_SCENARIO_FILE', 'FAKE_REAL_LOGIN_RULE', 'FAKE_AUTH_STDOUT_FILE', 'FAKE_LOGIN_TRANSIENT_FILE']) {
+    delete process.env[k]
+  }
+  process.env.FAKE_AUTH_USER_FILE = userFile
+  process.env.FAKE_LOGIN_MODE = 'success'
+  rmSync(auth, { force: true })
+
+  // F1) clearLoginQr never touches pluginDir()/assets (writing/deleting there trips dev-watcher).
+  const assetsDir = join(pluginRoot, 'assets')
+  mkdirSync(assetsDir, { recursive: true })
+  const sentinelAsset = join(assetsDir, 'doubao-login-qr-devwatcher-sentinel.png')
+  writeFileSync(sentinelAsset, 'sentinel-do-not-delete', 'utf8')
+  testHooks.clearLoginQr()
+  assert.ok(existsSync(sentinelAsset), 'clearLoginQr must NEVER delete files under pluginDir()/assets (avoids dev-watcher reload)')
+  rmSync(sentinelAsset, { force: true })
+
+  // F2) Post-QR exit 7 (non-passport, non-lock): NEVER trigger the 6x pre-QR transient loop,
+  //     NEVER spawn a new QR right after the user scanned, NEVER say "未能获取登录二维码".
+  const postQrCounter = join(root, 'post-qr-spawn-count')
+  process.env.FAKE_LOGIN_SCENARIO = 'post_qr_code7_fail'
+  process.env.FAKE_LOGIN_SCENARIO_FILE = postQrCounter
+  process.env.DOUBAO_ACP_POST_QR_CONFIRM_MS = '1200'
+  rmSync(postQrCounter, { force: true })
+  rmSync(auth, { force: true })
+  await testHooks.startLogin()
+  const postQr7 = await waitFor(['failed'], 15000)
+  assert.ok(!postQr7.message.includes('未能获取登录二维码'), `post-QR exit 7 must never be reported as missing QR: ${postQr7.message}`)
+  assert.ok(postQr7.message.includes('扫码后登录未完成'), `post-QR exit 7 must report an accurate post-scan failure: ${postQr7.message}`)
+  assert.equal(Number(readFileSync(postQrCounter, 'utf8').trim()), 1, 'post-QR exit 7 must NOT spawn repeated fresh QR attempts')
+  await new Promise((r) => setTimeout(r, 1500))
+  assert.equal(Number(readFileSync(postQrCounter, 'utf8').trim()), 1, 'no background retries may continue after post-QR failure settles')
+  assert.equal(testHooks.loginState().state, 'failed')
+
+  // F3) Post-QR non-zero exit (CLI says Login failed) BUT credentials are already written:
+  //     post-QR confirmation window converges to signed-in without spawning another QR.
+  rmSync(postQrCounter, { force: true })
+  rmSync(auth, { force: true })
+  process.env.FAKE_LOGIN_SCENARIO = 'post_qr_fail_but_authed'
+  process.env.FAKE_LOGIN_USER_ID = '888'
+  process.env.FAKE_AUTH_USER_ID = '888'
+  process.env.DOUBAO_ACP_POST_QR_CONFIRM_MS = '4000'
+  await testHooks.startLogin()
+  const postQrAuthed = await waitFor(['signed-in'], 15000)
+  assert.ok(postQrAuthed.message.includes('888'), `post-QR settle must recognize account 888: ${postQrAuthed.message}`)
+  assert.ok(!postQrAuthed.message.includes('未能获取登录二维码'))
+  assert.equal(Number(readFileSync(postQrCounter, 'utf8').trim()), 1)
+  delete process.env.FAKE_LOGIN_USER_ID
+
+  // F4) Explicit phone rejection after QR: immediate failed, zero auto-retry, zero QR churn.
+  rmSync(postQrCounter, { force: true })
+  rmSync(auth, { force: true })
+  process.env.FAKE_LOGIN_SCENARIO = 'post_qr_rejected_phone'
+  await testHooks.startLogin()
+  const rejectedState = await waitFor(['failed'], 10000)
+  assert.ok(rejectedState.message.includes('拒绝'), `phone rejection must mention rejection: ${rejectedState.message}`)
+  assert.equal(Number(readFileSync(postQrCounter, 'utf8').trim()), 1, 'phone rejection must never auto-retry login')
+  await new Promise((r) => setTimeout(r, 1200))
+  assert.equal(testHooks.loginState().state, 'failed')
+
+  // F5) Credentials become valid AFTER >8s of `failed` replies (old hard cap aborted at 8s
+  //     and then misreported it as missing QR): finishLoginSuccess must wait the full grace.
+  rmSync(postQrCounter, { force: true })
+  rmSync(auth, { force: true })
+  const failCounterFile = join(root, 'auth-fail-counter')
+  rmSync(failCounterFile, { force: true })
+  process.env.FAKE_LOGIN_SCENARIO = 'post_qr_delayed_verify'
+  process.env.FAKE_AUTH_FAIL_COUNTER = failCounterFile
+  process.env.FAKE_LOGIN_FAIL_PROBES = '8'
+  process.env.FAKE_LOGIN_USER_ID = '999'
+  process.env.FAKE_AUTH_USER_ID = '999'
+  process.env.DOUBAO_ACP_LOGIN_FAILED_GRACE_MS = '20000'
+  process.env.DOUBAO_ACP_LOGIN_VERIFY_TIMEOUT_MS = '30000'
+  await testHooks.startLogin()
+  const delayedVerified = await waitFor(['signed-in'], 30000)
+  assert.ok(delayedVerified.message.includes('999'), `delayed credential settle (>8s) must succeed for 999: ${delayedVerified.message}`)
+  assert.ok(!delayedVerified.message.includes('未能获取登录二维码'))
+  delete process.env.FAKE_AUTH_FAIL_COUNTER
+  delete process.env.FAKE_LOGIN_FAIL_PROBES
+  delete process.env.FAKE_LOGIN_USER_ID
+  delete process.env.DOUBAO_ACP_LOGIN_FAILED_GRACE_MS
+  delete process.env.DOUBAO_ACP_LOGIN_VERIFY_TIMEOUT_MS
+
+  // F6) Exact field reproduction (2026-12-25): on-disk JSON is the v0.4.7 "后台重启中断" idle
+  //     with startedAt:null and afterSwitch:true, while CLI auth is ALREADY on the new account.
+  const fieldJson = {
+    state: 'idle',
+    message: '上次换号准备因后台重启中断。可点击“刷新二维码”继续换号流程，或重新点击“引导换号”。',
+    qrAsset: null,
+    startedAt: null,
+    afterSwitch: true,
+    switchSourceUserId: '54349476678044',
+    qrIssuedAt: null
+  }
+  writeFileSync(loginStateFile, JSON.stringify(fieldJson), 'utf8')
+  writeFileSync(auth, 'fake', 'utf8')
+  writeFileSync(userFile, '1124143425920211', 'utf8')
+  process.env.FAKE_AUTH_USER_ID = '1124143425920211'
+  const restoredField = testHooks.restorePersistedLoginState()
+  assert.equal(restoredField.state, 'idle')
+  assert.equal(restoredField.startedAt, null, 'restore must preserve startedAt:null instead of fabricating Date.now()')
+  await testHooks.checkActiveIdentity()
+  assert.equal(testHooks.loginState().state, 'signed-in', `field interruption card must self-heal to signed-in: ${testHooks.loginState().message}`)
+  assert.ok(testHooks.loginState().message.includes('换号成功') && testHooks.loginState().message.includes('1124143425920211'), `expected switch success for 1124143425920211: ${testHooks.loginState().message}`)
+  assert.equal(JSON.parse(readFileSync(loginStateFile, 'utf8')).state, 'signed-in', 'healed signed-in state must be persisted to disk')
+
+  // F6b) Same interrupted leftover but user is NOT logged in: clear the scary "后台重启中断"
+  //      banner into an honest actionable state (never fabricate signed-in).
+  rmSync(auth, { force: true })
+  writeFileSync(loginStateFile, JSON.stringify(fieldJson), 'utf8')
+  testHooks.restorePersistedLoginState()
+  await testHooks.checkActiveIdentity()
+  assert.notEqual(testHooks.loginState().state, 'signed-in')
+  assert.ok(!testHooks.loginState().message.includes('后台重启中断'), `unlogged interrupted banner must be cleaned up: ${testHooks.loginState().message}`)
+
+  // F7) Fresh switch `starting` interrupted during QR request, then user finishes login:
+  //     orphan tracking settles to signed-in for the NEW account without repeating logout.
+  writeFileSync(loginStateFile, JSON.stringify({
+    state: 'starting', message: '正在请求二维码…', qrAsset: null, startedAt: Date.now() - 5000,
+    afterSwitch: true, switchSourceUserId: '54349476678044', loginPid: null
+  }), 'utf8')
+  assert.equal(testHooks.restorePersistedLoginState().state, 'starting')
+  writeFileSync(auth, 'fake', 'utf8')
+  writeFileSync(userFile, '123456789', 'utf8')
+  process.env.FAKE_AUTH_USER_ID = '123456789'
+  await testHooks.checkActiveIdentity()
+  assert.equal(testHooks.loginState().state, 'signed-in', `orphan starting must settle on new account login: ${testHooks.loginState().message}`)
+  assert.ok(testHooks.loginState().message.includes('123456789'))
+
+  // F7b) Inherited `starting` whose recorded child PID is DEFINITELY dead: bounded auto-resume
+  //      restarts QR acquisition automatically (no manual click) into an isolated QR asset.
+  await testHooks.stopLogin('cancelled', 'reset before dead-pid auto-resume test')
+  delete process.env.FAKE_LOGIN_SCENARIO
+  delete process.env.FAKE_LOGIN_SCENARIO_FILE
+  rmSync(auth, { force: true })
+  const deadProc = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+  await new Promise((r) => deadProc.once('exit', r))
+  const deadPid = deadProc.pid
+  writeFileSync(loginStateFile, JSON.stringify({
+    state: 'starting', message: '正在启动官方豆包 CLI 登录并获取二维码…', qrAsset: null, startedAt: Date.now() - 30000,
+    afterSwitch: false, loginPid: deadPid
+  }), 'utf8')
+  process.env.FAKE_LOGIN_MODE = 'wait'
+  process.env.DOUBAO_ACP_ORPHAN_RESUME_MS = '50'
+  assert.equal(testHooks.restorePersistedLoginState().state, 'starting')
+  await testHooks.checkActiveIdentity()
+  assert.equal(testHooks.loginState().state, 'starting', 'first dead-PID probe must allow grace, not immediately churn')
+  await new Promise((r) => setTimeout(r, 150))
+  await testHooks.checkActiveIdentity()
+  const resumedQr = await waitFor(['qr'], 15000)
+  assert.ok(resumedQr.qrAsset && resumedQr.qrAsset.startsWith('node_modules/.doubao-acp-qr/'), `auto-resumed QR must use isolated path: ${resumedQr.qrAsset}`)
+  assert.ok(existsSync(resolve(resumedQr.qrAsset)), 'auto-resumed QR PNG must exist on disk')
+  await testHooks.stopLogin('cancelled', 'cleanup auto-resumed login child')
+  delete process.env.DOUBAO_ACP_ORPHAN_RESUME_MS
+  delete process.env.FAKE_LOGIN_SCENARIO
+  delete process.env.FAKE_LOGIN_SCENARIO_FILE
+  delete process.env.DOUBAO_ACP_POST_QR_CONFIRM_MS
 
   delete process.env.FAKE_AUTH_USER_FILE
   process.env.FAKE_AUTH_USER_ID = '42'
