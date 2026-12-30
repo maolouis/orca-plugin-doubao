@@ -157,10 +157,26 @@ let lastPublishedQrName: string | null = null
 let lastQrIssuedAt: number | null = null
 let authStatusInFlight: Promise<DoubaoStatus['auth']> | null = null
 let authVerifyInFlight: Promise<DoubaoStatus['auth']> | null = null
+type AuthProbe = { auth: DoubaoStatus['auth']; observation: AuthObservation; generation: number }
+// Completion time of the last non-verify `doubao auth status` probe. Idle
+// identity ticks skip while this is recent so buildStatus / pushUsageStatus /
+// checkActiveIdentity never spawn the CLI for the same cycle twice.
+let lastAuthProbeAt = 0
+// Result of the last non-verify `currentActiveAuth(false)` probe, reused by
+// non-forced status/usage refreshes inside the idle window.
+let lastAuthProbe: (AuthProbe & { at: number }) | null = null
 
 function envMs(name: string, fallback: number, min = 10): number {
   const raw = Number(process.env[name])
   return Number.isFinite(raw) && raw >= min ? Math.floor(raw) : fallback
+}
+
+/** Idle identity-poll period. Each real `doubao auth status` spawns doubao.exe,
+ *  which on Windows leaves 2 x 1 MB ParfaitLog files behind, so steady-state
+ *  polling defaults to 10 minutes; active login / switch / orphan recovery
+ *  still probes every 5 s tick. */
+function identityIdlePollMs(): number {
+  return envMs('DOUBAO_ACP_IDENTITY_POLL_MS', 10 * 60 * 1000, 1000)
 }
 
 function loginActive(): boolean {
@@ -651,7 +667,10 @@ function readAuth(verify = false): Promise<DoubaoStatus['auth']> {
     return authVerifyInFlight
   }
   if (!authStatusInFlight) {
-    authStatusInFlight = readAuthOnce(false).finally(() => { authStatusInFlight = null })
+    authStatusInFlight = readAuthOnce(false).finally(() => {
+      authStatusInFlight = null
+      lastAuthProbeAt = Date.now()
+    })
   }
   return authStatusInFlight
 }
@@ -705,7 +724,7 @@ function observeAuth(auth: DoubaoStatus['auth']): AuthObservation {
   return { verifiedUserId, transitioned }
 }
 
-async function currentActiveAuth(verify = false) {
+async function currentActiveAuth(verify = false): Promise<AuthProbe> {
   // A slow CLI process may finish after a later probe observed a switch.
   for (;;) {
     const sequence = ++authProbeStarted
@@ -713,8 +732,19 @@ async function currentActiveAuth(verify = false) {
     if (sequence < authProbeApplied) continue
     authProbeApplied = sequence
     const observation = observeAuth(auth)
-    return { auth, observation, generation: usageGeneration }
+    const probe: AuthProbe = { auth, observation, generation: usageGeneration }
+    if (!verify) {
+      lastAuthProbeAt = Date.now()
+      lastAuthProbe = { ...probe, at: lastAuthProbeAt }
+    }
+    return probe
   }
+}
+
+/** Last non-verify identity probe while it is still inside the idle window;
+ *  non-forced status/usage refreshes reuse it instead of spawning another CLI. */
+function recentAuthProbe(): AuthProbe | null {
+  return lastAuthProbe && Date.now() - lastAuthProbe.at < identityIdlePollMs() ? lastAuthProbe : null
 }
 
 async function readBridge(shimPath: string, dbPath: string = DB): Promise<DoubaoStatus['bridge']> {
@@ -784,7 +814,7 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
     }
   }
   if (authProbe.observation.transitioned && authProbe.observation.verifiedUserId && !loginActive()) {
-    void pushUsageStatus(true).catch(() => undefined)
+    void pushUsageStatus(true, authProbe).catch(() => undefined)
   }
 
   const shimExists = existsSync(shim)
@@ -1310,7 +1340,7 @@ async function buildUsage(force = false, probe?: Awaited<ReturnType<typeof curre
     }
     const finalProbe = await currentActiveAuth(false)
     if (api && finalProbe.observation.transitioned && finalProbe.observation.verifiedUserId) {
-      void pushUsageStatus(true).catch(() => undefined)
+      void pushUsageStatus(true, finalProbe).catch(() => undefined)
     }
     const finalAuth = finalProbe.auth
     if (
@@ -1355,8 +1385,12 @@ async function buildUsage(force = false, probe?: Awaited<ReturnType<typeof curre
   }
 }
 
-async function pushUsageStatus(force = false): Promise<DoubaoUsage> {
-  const probe = await currentActiveAuth(false)
+async function pushUsageStatus(force = false, existingProbe?: AuthProbe): Promise<DoubaoUsage> {
+  // Forced/manual refreshes always probe fresh; non-forced refreshes (status-bar
+  // retries, the 10 min usage timer, the open panel's 60 s tick) reuse the latest
+  // identity probe while it is inside the idle window, so a single cycle never
+  // spawns `doubao auth status` twice.
+  const probe = existingProbe ?? (force ? null : recentAuthProbe()) ?? await currentActiveAuth(false)
   if (probe.generation !== usageGeneration) return staleUsage()
   const ticket = ++usagePresentationTicket
   const usage = await buildUsage(force, probe)
@@ -2873,13 +2907,20 @@ async function switchAccount(): Promise<DoubaoLoginState> {
   return loginState
 }
 
-async function checkActiveIdentity(): Promise<void> {
+async function checkActiveIdentity(force = false): Promise<void> {
   if (identityMonitorBusy) return
   // Any login state restored from a previous worker (QR on screen OR a `starting`
   // stage such as switch-prep / post-scan settle / backoff) has no child handle in
   // THIS instance, so monitor it via auth identity polling (+ PID liveness).
   const trackingOrphan = orphanTrack !== null && !loginProcess
   if (!trackingOrphan && loginActive()) return
+  // Active login / switch / orphan / startup reconciliation keeps the 5 s tick.
+  // Steady-state idle ticks are throttled to DOUBAO_ACP_IDENTITY_POLL_MS (default
+  // 10 min) and skip while the last real auth probe is still inside that window;
+  // callers that need an immediate identity check pass force=true.
+  const fastContext = orphanTrack !== null || interruptedRestorePending ||
+    (lastFlowAfterSwitch && Boolean(switchSourceUserId))
+  if (!force && !fastContext && lastAuthProbeAt > 0 && Date.now() - lastAuthProbeAt < identityIdlePollMs()) return
   identityMonitorBusy = true
   try {
     if (trackingOrphan && orphanTrack) {
@@ -2958,7 +2999,7 @@ async function checkActiveIdentity(): Promise<void> {
       }
       if (probe.observation.transitioned) await refreshModelsForObservation(probe.observation)
       if (probe.observation.transitioned && probe.observation.verifiedUserId) {
-        await pushUsageStatus(true)
+        await pushUsageStatus(true, probe)
       }
       return
     }
@@ -3014,7 +3055,7 @@ async function checkActiveIdentity(): Promise<void> {
 
     if (probe.observation.transitioned) await refreshModelsForObservation(probe.observation)
     if (probe.observation.transitioned && probe.observation.verifiedUserId) {
-      await pushUsageStatus(true)
+      await pushUsageStatus(true, probe)
     }
   } finally {
     identityMonitorBusy = false
@@ -3133,9 +3174,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   const usageTimer = setInterval(() => void pushUsageStatus(false).catch(() => undefined), 10 * 60 * 1000)
   usageTimer.unref?.()
-  // External `doubao login/logout` has no plugin event. A lightweight identity
-  // probe closes that gap: on any unknown or changed identity the old quota is
-  // withdrawn, and only a newly verified user may trigger a forced refresh.
+  // External `doubao login/logout` has no plugin event. The 5 s tick keeps
+  // active login/switch/orphan recovery responsive; idle ticks are throttled
+  // inside checkActiveIdentity to DOUBAO_ACP_IDENTITY_POLL_MS (default 10 min)
+  // so steady state does not spawn doubao.exe (and 2 x 1 MB ParfaitLog files)
+  // every 5 s on Windows.
   const identityTimer = setInterval(() => void checkActiveIdentity().catch(() => undefined), 5000)
   identityTimer.unref?.()
   disposers.push(() => clearInterval(identityTimer))
@@ -3226,4 +3269,6 @@ export async function deactivate(): Promise<void> {
   accountChangeObserved = false
   statusCache = null
   usageCache = null
+  lastAuthProbeAt = 0
+  lastAuthProbe = null
 }

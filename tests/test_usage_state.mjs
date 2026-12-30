@@ -219,7 +219,8 @@ try {
   // its bound quota without Python, elevation, or a Default-profile lookup.
   delete process.env.FAKE_AUTH_STATUS_MODE
   process.env.FAKE_AUTH_USER_ID = '42'
-  await testHooks.checkActiveIdentity()
+  // Idle ticks are throttled; force the probe as a manual identity check would.
+  await testHooks.checkActiveIdentity(true)
   await waitFor(
     () => posts.filter((entry) => entry.event === 'doubao.usageChanged').at(-1)?.payload?.ok === true,
     'verified identity did not refresh quota'
@@ -238,7 +239,7 @@ try {
   const latePanel = handlers.get('doubao.usage')({ force: true })
   await overviewStarted
   process.env.FAKE_AUTH_USER_ID = '84'
-  await testHooks.checkActiveIdentity()
+  await testHooks.checkActiveIdentity(true)
   holdOverview = false
   releaseOverview()
   assert.equal((await latePanel).ok, false)
