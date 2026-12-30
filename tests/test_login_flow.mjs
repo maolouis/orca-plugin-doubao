@@ -286,7 +286,7 @@ try {
   process.env.FAKE_LOGIN_SCENARIO = 'restore_session_once'
   process.env.FAKE_LOGIN_SCENARIO_FILE = restoreScenarioCounter
   process.env.FAKE_OLD_USER_ID = '111'
-  await testHooks.checkActiveIdentity() // sets lastAuthUserId = '111'
+  await testHooks.checkActiveIdentity(true) // sets lastAuthUserId = '111'
   await testHooks.switchAccount()
   const restoredQr = await waitFor(['qr', 'failed'], 25000)
   assert.equal(restoredQr.state, 'qr', `expected real switch QR after session auto-restore, got ${restoredQr.state}: ${restoredQr.message}`)
@@ -464,7 +464,7 @@ try {
   writeFileSync(userFile, '555', 'utf8')
   process.env.FAKE_AUTH_USER_FILE = userFile
   process.env.FAKE_AUTH_USER_ID = '555'
-  await testHooks.checkActiveIdentity() // sets lastAuthUserId = '555' (old account)
+  await testHooks.checkActiveIdentity(true) // sets lastAuthUserId = '555' (old account)
   rmSync(generationFile, { force: true })
   process.env.FAKE_LOGIN_MODE = 'wait'
   await testHooks.switchAccount() // logs out 555 -> real QR
