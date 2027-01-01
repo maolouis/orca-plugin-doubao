@@ -601,6 +601,14 @@ class ShimStartupTests(unittest.TestCase):
             env={**os.environ, "NODE_NO_WARNINGS": "1"},
         )
 
+    def test_cli_storage_guard_prunes_old_records(self) -> None:
+        subprocess.run(
+            ["node", "--experimental-strip-types", str(ROOT / "tests/test_storage_guard.mjs")],
+            cwd=ROOT,
+            check=True,
+            env={**os.environ, "NODE_NO_WARNINGS": "1"},
+        )
+
     def test_last_model_never_pins_without_catalog_snapshot(self) -> None:
         # Cross-account regression: last-model.txt holds account A's raw ID,
         # account-models.json is absent (cleared after switch). The shim must

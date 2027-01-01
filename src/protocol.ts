@@ -44,6 +44,20 @@ export type DoubaoStatus = {
     restarts: number
     last: string
   }
+  /** 豆包 CLI 本地存储（db_storage.json）水位；写满 4 MB 后 session/new 会报 invalid argument */
+  storage: {
+    path: string
+    exists: boolean
+    bytes: number
+    limitBytes: number
+    state: 'ok' | 'warn' | 'full'
+    keys: number
+    /** acp:choices:* 中没有对应 acp:session:* 的孤立条目 */
+    orphanChoices: number
+    /** acp:mutation-turn:* 会话轮次回执条目 */
+    turnRecords: number
+    note: string
+  }
 }
 
 export type DoubaoAction = { ok: boolean; steps: string[]; data?: Record<string, unknown> }
@@ -123,6 +137,8 @@ declare module 'orca' {
     'doubao.login.terminal': { output: DoubaoLoginState }
     /** After explicit UI confirmation, use official logout then show a fresh login QR. */
     'doubao.account.switch': { input: { confirmed: true }; output: DoubaoLoginState }
+    /** After explicit UI confirmation, back up the CLI db_storage.json and prune orphan choices + oldest turn receipts. */
+    'doubao.storage.repair': { input: { confirmed: true }; output: DoubaoAction }
   }
   interface PluginPanelEvents {
     'doubao.changed': DoubaoStatus

@@ -236,6 +236,20 @@ override to the displayed shim path, fully restart Orca, and open a new chat.
 See [upgrade and recovery](docs/upgrade-recovery.md) for the version and
 integrity-error matrix.
 
+## CLI local storage guard
+
+The official CLI keeps per-account ACP session metadata in
+`doubao-cli-pc-login/<userId>/db_storage.json` and caps that file at 4 MiB.
+When the cap is reached, every storage write fails (`storage_error=5`) and new
+`session/new` calls answer `invalid argument`, so starting any Kimi chat fails
+while loading old sessions still works. The panel's **CLI 本地存储** card shows
+the file's size, orphaned `acp:choices:*` entries and `acp:mutation-turn:`
+receipt count. When it is near or at the cap, **清理旧存储记录** asks for
+confirmation, backs up the file next to itself as `db_storage.json.bak-agent-*`,
+then removes choices that no longer match an existing session and the oldest
+turn receipts until the file fits a 2 MiB budget. Session metadata and recent
+history are kept.
+
 ## Watchdog and privacy
 
 `shim.log` contains operational watchdog metadata. Full ACP traffic logging is
