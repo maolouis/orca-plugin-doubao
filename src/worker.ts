@@ -57,6 +57,13 @@ const EFFORT_LABELS: Record<string, string> = {
   max: '最高'
 }
 const BACKUP_ROOT = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'backups') : join(HOME, '.doubao-acp', 'backups')
+/** Doubao CLI's ShellAPIStorage caps db_storage.json at 4 MiB. Once full every
+ *  db.set fails (storage_error=5) and session/new answers -32603 "invalid
+ *  argument", so new Kimi chats fail while session/load keeps working. */
+const CLI_STORAGE_LIMIT = 4 * 1024 * 1024
+const CLI_STORAGE_WARN = 3 * 1024 * 1024
+const CLI_STORAGE_FULL_MARGIN = 64 * 1024
+const CLI_STORAGE_REPAIR_TARGET = 2 * 1024 * 1024
 /** Orca keeps its state under %APPDATA%\orca (a junction on machines that moved it). */
 const DB = join(ORCA_DATA_DIR, 'profiles', 'local-default', 'profile-state.db')
 /** Cookie header copied from the signed-in Doubao desktop profile. */
@@ -759,6 +766,209 @@ async function readBridge(shimPath: string, dbPath: string = DB): Promise<Doubao
   }
 }
 
+/** CLI per-account profile root: `<doubao_cli>/doubao-cli-pc-login/<uid>/db_storage.json`. */
+function cliProfileRoot(): string {
+  return join(dirname(dirname(DOUBAO_HOME)), 'doubao-cli-pc-login')
+}
+
+function findCliStoragePath(userId: string | null): string | null {
+  const root = cliProfileRoot()
+  if (userId && /^[0-9]{1,32}$/.test(userId)) return join(root, userId, 'db_storage.json')
+  try {
+    let best: { path: string; mtime: number } | null = null
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const candidate = join(root, entry.name, 'db_storage.json')
+      try {
+        const stat = statSync(candidate)
+        if (!stat.isFile()) continue
+        if (!best || stat.mtimeMs > best.mtime) best = { path: candidate, mtime: stat.mtimeMs }
+      } catch { /* profile has no storage file */ }
+    }
+    return best?.path ?? null
+  } catch {
+    return null
+  }
+}
+
+type CliStorageDoc = { doc: Record<string, unknown>; values: Record<string, unknown> }
+
+function parseCliStorage(path: string): CliStorageDoc | null {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const doc = parsed as Record<string, unknown>
+    const raw = doc.values
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+    return { doc, values: raw as Record<string, unknown> }
+  } catch {
+    return null
+  }
+}
+
+function cliStorageSessionIds(values: Record<string, unknown>): Set<string> {
+  const ids = new Set<string>()
+  for (const key of Object.keys(values)) {
+    if (key.startsWith('acp:session:')) ids.add(key.slice('acp:session:'.length))
+  }
+  return ids
+}
+
+function cliStorageOrphanChoiceKeys(values: Record<string, unknown>, sessions: Set<string>): string[] {
+  return Object.keys(values).filter(
+    (key) => key.startsWith('acp:choices:') && !sessions.has(key.slice('acp:choices:'.length))
+  )
+}
+
+/** Latest receipt timestamp (ms) stored in an `acp:mutation-turn:*` value, which
+ *  the CLI double-encodes as JSON strings. Returns 0 for empty receipts. */
+function cliTurnTimestamp(value: unknown): number {
+  let current: unknown = value
+  for (let round = 0; round < 4 && typeof current === 'string'; round++) {
+    try {
+      current = JSON.parse(current)
+    } catch {
+      return 0
+    }
+  }
+  if (!current || typeof current !== 'object') return 0
+  const receipts = (current as { receipts?: unknown }).receipts
+  if (!Array.isArray(receipts)) return 0
+  let latest = 0
+  for (const receipt of receipts) {
+    if (!receipt || typeof receipt !== 'object') continue
+    const at = (receipt as { at?: unknown }).at
+    if (typeof at === 'number' && Number.isFinite(at) && at > latest) latest = at
+  }
+  return latest
+}
+
+/** The CLI writes db_storage.json with Go's encoding/json, which also escapes
+ *  `<`, `>` and `&`; count those bytes so the 4 MiB cap estimate matches. */
+function goEncodedBytes(text: string): number {
+  return Buffer.byteLength(
+    text.replace(/&/g, '\\u0026').replace(/</g, '\\u003c').replace(/>/g, '\\u003e')
+  )
+}
+
+function analyzeCliStorage(path: string | null): DoubaoStatus['storage'] {
+  const base = {
+    path: path ?? '',
+    exists: false,
+    bytes: 0,
+    limitBytes: CLI_STORAGE_LIMIT,
+    state: 'ok' as const,
+    keys: 0,
+    orphanChoices: 0,
+    turnRecords: 0
+  }
+  if (!path || !existsSync(path)) return { ...base, note: path ? '未找到 CLI 本地存储文件' : '未找到 CLI 账号存储目录' }
+  let bytes = 0
+  try {
+    bytes = statSync(path).size
+  } catch {
+    return { ...base, note: '无法读取 CLI 本地存储信息' }
+  }
+  const parsed = parseCliStorage(path)
+  const values = parsed?.values ?? {}
+  const sessions = cliStorageSessionIds(values)
+  const keys = parsed ? Object.keys(values).length : 0
+  const orphanChoices = parsed ? cliStorageOrphanChoiceKeys(values, sessions).length : 0
+  const turnRecords = parsed ? Object.keys(values).filter((key) => key.startsWith('acp:mutation-turn:')).length : 0
+  const state: 'ok' | 'warn' | 'full' =
+    bytes >= CLI_STORAGE_LIMIT - CLI_STORAGE_FULL_MARGIN ? 'full' : bytes >= CLI_STORAGE_WARN ? 'warn' : 'ok'
+  const percent = Math.round((bytes / CLI_STORAGE_LIMIT) * 100)
+  const note = !parsed
+    ? 'CLI 本地存储无法解析，暂不能评估空间占用'
+    : state === 'full'
+      ? `CLI 本地存储接近或已达 4 MB 上限（${percent}%），新建 Kimi 会话会报 invalid argument；请立即清理旧存储记录。`
+      : state === 'warn'
+        ? `CLI 本地存储已用 ${percent}%，接近 4 MB 上限；建议清理旧存储记录。`
+        : `CLI 本地存储已用 ${percent}%。`
+  return { path, exists: true, bytes, limitBytes: CLI_STORAGE_LIMIT, state, keys, orphanChoices, turnRecords, note }
+}
+
+function backupStamp(now = new Date()): string {
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+}
+
+/** Back up db_storage.json and prune orphan acp:choices:* plus the oldest
+ *  acp:mutation-turn:* receipts until the file fits the repair target. Only
+ *  replay receipts for old turns are dropped; session metadata is kept. */
+function repairCliStorage(path: string, targetBytes: number = CLI_STORAGE_REPAIR_TARGET): DoubaoAction {
+  if (!existsSync(path)) return { ok: false, steps: [`未找到 CLI 本地存储：${path}`] }
+  const parsed = parseCliStorage(path)
+  if (!parsed) return { ok: false, steps: [`CLI 本地存储无法解析，未做修改：${path}`] }
+  let before = 0
+  let mode = 0o600
+  try {
+    const stat = statSync(path)
+    before = stat.size
+    mode = stat.mode & 0o777
+  } catch (error) {
+    return { ok: false, steps: [`无法读取 CLI 本地存储信息：${error instanceof Error ? error.message : String(error)}`] }
+  }
+  const sessions = cliStorageSessionIds(parsed.values)
+  const orphanChoices = cliStorageOrphanChoiceKeys(parsed.values, sessions)
+  const next: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(parsed.values)) next[key] = value
+  for (const key of orphanChoices) delete next[key]
+  const droppedChoices = orphanChoices.length
+  const serialize = () => JSON.stringify({ ...parsed.doc, values: next })
+  if (before <= CLI_STORAGE_WARN && droppedChoices === 0) {
+    return {
+      ok: true,
+      steps: [`CLI 本地存储状态正常（${before} 字节），无需清理。`],
+      data: { path, backup: null, bytesBefore: before, bytesAfter: before, droppedChoices: 0, droppedTurns: 0 }
+    }
+  }
+  const turnKeys = Object.keys(next)
+    .filter((key) => key.startsWith('acp:mutation-turn:'))
+    .map((key) => ({ key, at: cliTurnTimestamp(next[key]) }))
+    .sort((a, b) => a.at - b.at)
+  let droppedTurns = 0
+  let estimated = goEncodedBytes(serialize())
+  for (const item of turnKeys) {
+    if (estimated <= targetBytes) break
+    const entry = `${JSON.stringify(item.key)}:${JSON.stringify(next[item.key])},`
+    estimated -= goEncodedBytes(entry)
+    delete next[item.key]
+    droppedTurns++
+  }
+  // Dropping all turn receipts may not be enough on its own; never loop further.
+  const stamp = backupStamp()
+  let backup = `${path}.bak-agent-${stamp}`
+  for (let n = 1; existsSync(backup); n++) backup = `${path}.bak-agent-${stamp}-${n}`
+  try {
+    copyFileSync(path, backup)
+  } catch (error) {
+    return { ok: false, steps: [`备份 CLI 本地存储失败，未做修改：${error instanceof Error ? error.message : String(error)}`] }
+  }
+  const text = serialize()
+  const tmp = `${path}.tmp-agent-${process.pid}-${Date.now()}`
+  try {
+    writeFileSync(tmp, text, { encoding: 'utf8', mode })
+    renameSync(tmp, path)
+  } catch (error) {
+    try { rmSync(tmp, { force: true }) } catch { /* best effort */ }
+    return { ok: false, steps: [`已备份到 ${backup}`, `写入清理结果失败：${error instanceof Error ? error.message : String(error)}`] }
+  }
+  let after = Buffer.byteLength(text)
+  try { after = statSync(path).size } catch { /* keep serialized size */ }
+  const steps = [
+    `已备份 CLI 本地存储：${backup}（${before} 字节）`,
+    `清理孤立 choices ${droppedChoices} 条、最旧会话轮次回执 ${droppedTurns} 条`,
+    `存储大小 ${before} → ${after} 字节（上限 ${CLI_STORAGE_LIMIT}）`,
+    '如 Kimi 会话仍报 invalid argument，请重启 Orca 后再试。'
+  ]
+  return {
+    ok: true,
+    steps,
+    data: { path, backup, bytesBefore: before, bytesAfter: after, droppedChoices, droppedTurns }
+  }
+}
+
 async function buildStatus(force = false): Promise<DoubaoStatus> {
   if (!force && statusCache && Date.now() - statusCache.at < 30000) return statusCache.status
   const dir = pluginDir()
@@ -816,7 +1026,8 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
     bridge: await readBridge(shim),
     effort: { current: effort.current, path: effortPath, note: effort.note },
     shimLog: { path: shimLog, exists: existsSync(shimLog), tail: tail(shimLog, 6) },
-    health: bridgeHealth(shimLog)
+    health: bridgeHealth(shimLog),
+    storage: analyzeCliStorage(findCliStoragePath(auth.userId ?? observedAuthUserId ?? null))
   }
   statusCache = { at: Date.now(), status: built }
   return built
@@ -3050,6 +3261,13 @@ export const testHooks = {
   },
   readAccountModelState: async () => readAccountModelState(await shimDir()),
   readBridgeForTest: (shimPath: string, dbPath: string) => readBridge(shimPath, dbPath),
+  analyzeCliStorage: (path: string | null) => analyzeCliStorage(path),
+  repairCliStorage: (path: string, targetBytes?: number) => repairCliStorage(path, targetBytes),
+  cliStorageConstants: () => ({
+    limit: CLI_STORAGE_LIMIT,
+    warn: CLI_STORAGE_WARN,
+    target: CLI_STORAGE_REPAIR_TARGET
+  }),
   invalidateModelRefresh: () => { modelRefreshGeneration++ }
 }
 
@@ -3083,12 +3301,14 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('doubao.check', async () => {
     const s = await buildStatus(true)
+    const storageLabel = s.storage.state === 'full' ? '已满' : s.storage.state === 'warn' ? '接近上限' : '正常'
     return [
       `豆包 CLI：${s.cli.exists ? '已安装' : '缺失'}（${s.cli.path}）`,
       `插件：${s.env.pluginVersion}；官方运行时硬链接：${s.runtime.state === 'ok' ? '未发现' : s.runtime.linked.map((item) => `${item.path} nlink=${item.links}`).join('，')}`,
       `登录：${s.auth.state} - ${s.auth.detail}`,
       `Shim：${s.shim.exists ? `已安装，${Math.round(s.shim.bytes / 1024)} KB` : '缺失'}（${s.shim.path}）`,
-      `桥接：${s.bridge.active ? '已接管 Kimi 槽位' : '未接管'} - ${s.bridge.note}`
+      `桥接：${s.bridge.active ? '已接管 Kimi 槽位' : '未接管'} - ${s.bridge.note}`,
+      `CLI 本地存储：${s.storage.exists ? `${Math.round(s.storage.bytes / 1024)} KB / ${Math.round(s.storage.limitBytes / 1024)} KB（${storageLabel}；孤立 choices ${s.storage.orphanChoices} 条，轮次回执 ${s.storage.turnRecords} 条）` : '未找到'}`
     ].join('\n')
   })
 
@@ -3157,6 +3377,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('doubao.effort.set', async ({ effort }) => {
     const path = join(await shimDir(), EFFORT_NAME)
     return writeEffort(path, effort)
+  })
+
+  orca.panels.handle('doubao.storage.repair', async ({ confirmed }) => {
+    if (confirmed !== true) throw new Error('清理 CLI 本地存储必须由面板明确确认')
+    const auth = await readAuth(false)
+    const path = findCliStoragePath(auth.userId ?? observedAuthUserId ?? null)
+    if (!path) return { ok: false, steps: ['未找到 CLI 账号存储目录（doubao-cli-pc-login）'] }
+    const result = repairCliStorage(path)
+    statusCache = null
+    orca.panels.post('doubao.changed', await buildStatus(true))
+    orca.log(result.steps.join(' | '))
+    return result
   })
 
   orca.panels.handle('doubao.logs', async ({ lines }) => ({

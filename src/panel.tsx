@@ -15,6 +15,7 @@ const detailOpen = atom<boolean>(false)
 // screen over a QR that is already on screen.
 const login = atom<DoubaoLoginState | null>('login', null, { persist: 'plugin' })
 const confirmingSwitch = atom<boolean>('confirming-switch', false)
+const confirmingStorage = atom<boolean>('confirming-storage', false)
 const cookieOpen = atom<boolean>(false)
 const cookieDraft = atom<string>('')
 
@@ -161,6 +162,26 @@ async function restore(): Promise<void> {
     set(message, result.steps.join('\n'))
     set(status, await plugin.request('doubao.status', { force: true }))
   } catch (error) {
+    set(message, error instanceof Error ? error.message : String(error))
+  } finally {
+    set(busy, null)
+  }
+}
+
+async function repairStorage(): Promise<void> {
+  if (!read(confirmingStorage)) {
+    set(confirmingStorage, true)
+    set(message, '再点一次确认清理：会先备份 db_storage.json，再删除不存在会话的 choices 与最旧的会话轮次回执，以释放豆包 CLI 本地存储空间；不会删除现有会话本身。若可能有豆包回复正在生成，请等它结束后再清理。')
+    return
+  }
+  set(confirmingStorage, false)
+  set(busy, 'storage-repair')
+  try {
+    const result = await plugin.request('doubao.storage.repair', { confirmed: true })
+    set(message, result.steps.join('\n'))
+    set(status, await plugin.request('doubao.status', { force: true }))
+  } catch (error) {
+    set(confirmingStorage, false)
     set(message, error instanceof Error ? error.message : String(error))
   } finally {
     set(busy, null)
@@ -442,6 +463,7 @@ export default function Panel() {
   const note = read(message)
   const logText = read(logs)
   const confirming = read(confirmingRestore)
+  const storageConfirm = read(confirmingStorage)
   const mr = read(modelRange)
   const detail = read(detailOpen)
   const loginInfo = read(login)
@@ -675,6 +697,39 @@ export default function Panel() {
               {s.health.last ? <Text muted size="xs">{s.health.last}</Text> : null}
               <Text muted size="xs">
                 卡住时对话里会先出现“⚠️ 桥接告警”，超过设定时间自动中止本回合并报错，不会再无限停在“正在发送…”。
+              </Text>
+            </Stack>
+          </Card>
+
+          <Card title="CLI 本地存储">
+            <Stack gap="xs">
+              <Row justify="between">
+                <Text size="sm">db_storage.json</Text>
+                <Badge tone={s.storage.state === 'full' ? 'danger' : s.storage.state === 'warn' ? 'warning' : 'success'}>
+                  {!s.storage.exists ? '未找到' : s.storage.state === 'full' ? '已满' : s.storage.state === 'warn' ? '接近上限' : '正常'}
+                </Badge>
+              </Row>
+              {s.storage.exists ? (
+                <>
+                  <Text muted size="xs">{s.storage.path}</Text>
+                  <Row gap="sm" wrap>
+                    <Text muted size="xs">{Math.round(s.storage.bytes / 1024)} KB / {Math.round(s.storage.limitBytes / 1024)} KB</Text>
+                    <Text muted size="xs">键 {s.storage.keys}</Text>
+                    <Text muted size="xs">孤立 choices {s.storage.orphanChoices}</Text>
+                    <Text muted size="xs">轮次回执 {s.storage.turnRecords}</Text>
+                  </Row>
+                </>
+              ) : null}
+              <Text size="sm">{s.storage.note}</Text>
+              {s.storage.exists && (s.storage.state !== 'ok' || s.storage.orphanChoices > 0) ? (
+                <Row>
+                  <Button variant="ghost" tone={storageConfirm ? 'danger' : undefined} icon="delete" onPress={() => void repairStorage()} disabled={b !== null}>
+                    {b === 'storage-repair' ? '清理中…' : storageConfirm ? '确认清理并备份' : '清理旧存储记录'}
+                  </Button>
+                </Row>
+              ) : null}
+              <Text muted size="xs">
+                豆包 CLI 把会话索引存在上限 4 MB 的本地存储里；写满后新建 Kimi 会话会报 invalid argument。清理前会自动备份原文件，只删除无对应会话的 choices 与最旧的轮次回执，保留最近会话记录。
               </Text>
             </Stack>
           </Card>
